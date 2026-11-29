@@ -1,98 +1,700 @@
-function Evaluation() {
+import { useState, useEffect } from "react";
+import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
+
+function isRetrievalSuccessful(retrievedList, expectedMemory) {
+  if (expectedMemory === null || expectedMemory === undefined) {
+    return !retrievedList || retrievedList.length === 0;
+  }
   return (
-    <div className="min-h-screen bg-slate-950 text-white p-8">
+    Array.isArray(retrievedList) &&
+    retrievedList.some((m) => m && m.content === expectedMemory)
+  );
+}
 
-      <h1 className="text-4xl font-bold mb-2">
-        Agent Evaluation
-      </h1>
+function Evaluation() {
+  // ─── Benchmark Metrics ───────────────────────────────────────────────────
+  const metrics = benchmarkData?.metrics || {};
+  const scenarios = benchmarkData?.results || [];
 
-      <p className="text-slate-400 mb-8">
-        Evaluate the performance and quality of your agent's responses.
-      </p>
+  const totalScenarios = metrics.total_scenarios ?? scenarios.length;
+  const baselineAccuracy = metrics.baseline_success_rate ?? 0;
+  const contextualAccuracy = metrics.contextual_success_rate ?? 0;
+  const improvementPoints = (contextualAccuracy - baselineAccuracy).toFixed(2);
 
-      {/* Evaluation Summary */}
-      <div className="grid grid-cols-3 gap-6 mb-8">
+  // Dynamic scenario counts for filter pills derived from benchmark data
+  const baselinePassedCount = scenarios.filter((s) =>
+    isRetrievalSuccessful(s.baseline, s.expected_memory)
+  ).length;
+  const baselineFailedCount = scenarios.length - baselinePassedCount;
+  const contextualPassedCount = scenarios.filter((s) =>
+    isRetrievalSuccessful(s.contextual, s.expected_memory)
+  ).length;
+  const contextualFailedCount = scenarios.length - contextualPassedCount;
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-          <p className="text-slate-400">
-            Total Evaluations
-          </p>
+  // ─── Scenario Explorer State ─────────────────────────────────────────────
+  const [activeFilter, setActiveFilter] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [expandedIds, setExpandedIds] = useState(new Set());
 
-          <h2 className="text-3xl font-bold mt-2">
-            0
-          </h2>
-        </div>
+  const toggleExpand = (id) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-          <p className="text-slate-400">
-            Average Score
-          </p>
+  // ─── Live Diagnostics State ──────────────────────────────────────────────
+  const [diagnostics, setDiagnostics] = useState({
+    backend: "checking",
+    memoryApi: "checking",
+    memoryCount: null,
+    error: null,
+  });
+  const [loadingDiag, setLoadingDiag] = useState(false);
+  const [diagTrigger, setDiagTrigger] = useState(0);
 
-          <h2 className="text-3xl font-bold mt-2">
-            0%
-          </h2>
-        </div>
+  useEffect(() => {
+    let ignore = false;
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-          <p className="text-slate-400">
-            Improvements
-          </p>
+    async function checkDiagnostics() {
+      let backendOnline = false;
+      let memoryOk = false;
+      let memoryCount = null;
+      let errMessage = null;
 
-          <h2 className="text-3xl font-bold mt-2">
-            0
-          </h2>
-        </div>
+      try {
+        const healthRes = await fetch("http://127.0.0.1:8000/health");
+        if (healthRes.ok) {
+          backendOnline = true;
+        }
+      } catch {
+        backendOnline = false;
+      }
 
-      </div>
+      if (backendOnline) {
+        try {
+          const userParam = encodeURIComponent("demo_user");
+          const memRes = await fetch(
+            `http://127.0.0.1:8000/memories/${userParam}`
+          );
+          if (memRes.ok) {
+            memoryOk = true;
+            const memData = await memRes.json();
+            memoryCount = Array.isArray(memData.memories)
+              ? memData.memories.length
+              : memData.count || 0;
+          } else {
+            memoryOk = false;
+            errMessage = `Memory API returned status HTTP ${memRes.status}`;
+          }
+        } catch {
+          memoryOk = false;
+          errMessage = "Failed to query memories endpoint.";
+        }
+      } else {
+        errMessage =
+          "Cannot connect to backend at http://127.0.0.1:8000. Server is currently offline.";
+      }
 
-      {/* Evaluation Panel */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+      if (!ignore) {
+        setDiagnostics({
+          backend: backendOnline ? "online" : "offline",
+          memoryApi: memoryOk ? "available" : "unavailable",
+          memoryCount,
+          error: errMessage,
+        });
+        setLoadingDiag(false);
+      }
+    }
 
-        <h2 className="text-xl font-semibold mb-4">
-          Response Evaluation
-        </h2>
+    checkDiagnostics();
 
-        <p className="text-slate-400">
-          Agent responses will be evaluated based on accuracy,
-          relevance, and quality.
+    return () => {
+      ignore = true;
+    };
+  }, [diagTrigger]);
+
+  const handleRefreshDiag = () => {
+    setLoadingDiag(true);
+    setDiagTrigger((t) => t + 1);
+  };
+
+  // ─── Filter & Search Logic ────────────────────────────────────────────────
+  const filteredScenarios = scenarios.filter((s) => {
+    const baselinePassed = isRetrievalSuccessful(s.baseline, s.expected_memory);
+    const contextualPassed = isRetrievalSuccessful(
+      s.contextual,
+      s.expected_memory
+    );
+
+    if (activeFilter === "baseline_passed" && !baselinePassed) return false;
+    if (activeFilter === "baseline_failed" && baselinePassed) return false;
+    if (activeFilter === "contextual_passed" && !contextualPassed) return false;
+    if (activeFilter === "contextual_failed" && contextualPassed) return false;
+
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase().trim();
+      const idMatch = (s.id || "").toLowerCase().includes(q);
+      const descMatch = (s.description || "").toLowerCase().includes(q);
+      const queryMatch = (s.query || "").toLowerCase().includes(q);
+      return idMatch || descMatch || queryMatch;
+    }
+
+    return true;
+  });
+
+  const allFilteredExpanded =
+    filteredScenarios.length > 0 &&
+    filteredScenarios.every((s) => expandedIds.has(s.id));
+
+  const toggleAll = () => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredExpanded) {
+        filteredScenarios.forEach((s) => next.delete(s.id));
+      } else {
+        filteredScenarios.forEach((s) => next.add(s.id));
+      }
+      return next;
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-white p-4 sm:p-8 space-y-8">
+      {/* Page Header */}
+      <div>
+        <h1 className="text-3xl sm:text-4xl font-bold mb-2">
+          Agent Evaluation &amp; Benchmarks
+        </h1>
+        <p className="text-slate-400 text-sm sm:text-base">
+          Analyze retrieval benchmark results and monitor live backend health.
         </p>
-
-        <div className="mt-6 flex gap-4">
-
-          <div className="flex-1 bg-slate-800 rounded-lg p-4">
-            <p className="text-slate-400 text-sm">
-              Accuracy
-            </p>
-
-            <p className="text-2xl font-bold mt-2">
-              —
-            </p>
-          </div>
-
-          <div className="flex-1 bg-slate-800 rounded-lg p-4">
-            <p className="text-slate-400 text-sm">
-              Relevance
-            </p>
-
-            <p className="text-2xl font-bold mt-2">
-              —
-            </p>
-          </div>
-
-          <div className="flex-1 bg-slate-800 rounded-lg p-4">
-            <p className="text-slate-400 text-sm">
-              Overall Quality
-            </p>
-
-            <p className="text-2xl font-bold mt-2">
-              —
-            </p>
-          </div>
-
-        </div>
-
       </div>
 
+      {/* ─── 1. Offline Benchmark Summary ─────────────────────────────────── */}
+      <section className="space-y-4">
+        <div>
+          <div className="flex flex-wrap items-center gap-2 mb-1">
+            <h2 className="text-xl sm:text-2xl font-bold text-slate-100">
+              Offline Benchmark — Contextual Memory Retrieval
+            </h2>
+            <span className="text-xs px-2.5 py-0.5 rounded-full font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+              Static Benchmark Data
+            </span>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-lg p-3 text-xs sm:text-sm text-slate-400 flex items-center gap-2">
+            <svg
+              className="w-4 h-4 text-indigo-400 shrink-0"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="2"
+                d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+              />
+            </svg>
+            <span>
+              These results represent a previously executed offline benchmark,
+              not live model accuracy.
+            </span>
+          </div>
+        </div>
+
+        {/* Benchmark Metric Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+            <p className="text-slate-400 text-sm font-medium">Total Scenarios</p>
+            <h3 className="text-3xl font-bold mt-2 text-white">
+              {totalScenarios}
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">Predefined test cases</p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+            <p className="text-slate-400 text-sm font-medium">
+              Baseline Retrieval Accuracy
+            </p>
+            <h3 className="text-3xl font-bold mt-2 text-rose-400">
+              {baselineAccuracy}%
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">Standard keyword search</p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+            <p className="text-slate-400 text-sm font-medium">
+              Contextual Retrieval Accuracy
+            </p>
+            <h3 className="text-3xl font-bold mt-2 text-emerald-400">
+              {contextualAccuracy}%
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">
+              Semantic contextual memory
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+            <p className="text-slate-400 text-sm font-medium">
+              Accuracy Improvement
+            </p>
+            <h3 className="text-3xl font-bold mt-2 text-teal-400">
+              +{improvementPoints} pp
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">
+              Percentage points increase
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* ─── 2. Interactive Benchmark Scenario Explorer ─────────────────────── */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6 space-y-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-xl font-semibold">
+              Benchmark Scenario Explorer
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Compare individual baseline vs. contextual retrieval results
+              across scenarios.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={toggleAll}
+            className="text-xs text-teal-400 hover:text-teal-300 font-medium px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors self-start md:self-auto"
+          >
+            {allFilteredExpanded ? "Collapse All" : "Expand All"}
+          </button>
+        </div>
+
+        {/* Search and Filters */}
+        <div className="flex flex-col sm:flex-row gap-3 pt-1">
+          <div className="relative flex-1">
+            <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+              <svg
+                className="w-4 h-4"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth="2"
+                  d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+                />
+              </svg>
+            </span>
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search by ID, query, or description..."
+              className="w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 pr-4 py-2 text-sm text-white placeholder-slate-500 outline-none focus:border-teal-500 transition-colors"
+            />
+          </div>
+
+          {/* Filter Pills */}
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { id: "all", label: `All (${scenarios.length})` },
+              {
+                id: "baseline_passed",
+                label: `Baseline Passed (${baselinePassedCount})`,
+              },
+              {
+                id: "baseline_failed",
+                label: `Baseline Failed (${baselineFailedCount})`,
+              },
+              {
+                id: "contextual_passed",
+                label: `Contextual Passed (${contextualPassedCount})`,
+              },
+              {
+                id: "contextual_failed",
+                label: `Contextual Failed (${contextualFailedCount})`,
+              },
+            ].map((f) => {
+              const isActive = activeFilter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setActiveFilter(f.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                    isActive
+                      ? "bg-teal-600 text-white border-teal-500 shadow-sm"
+                      : "bg-slate-800 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700/60"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Scenarios List */}
+        {filteredScenarios.length === 0 ? (
+          <div className="rounded-lg bg-slate-800/40 border border-slate-700/60 p-8 text-center my-4">
+            <p className="text-slate-400 font-medium">
+              No benchmark scenarios match your filter or search.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveFilter("all");
+                setSearchQuery("");
+              }}
+              className="mt-3 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20"
+            >
+              Reset Filters
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {filteredScenarios.map((s) => {
+              const baselinePassed = isRetrievalSuccessful(
+                s.baseline,
+                s.expected_memory
+              );
+              const contextualPassed = isRetrievalSuccessful(
+                s.contextual,
+                s.expected_memory
+              );
+              const isExpanded = expandedIds.has(s.id);
+
+              return (
+                <div
+                  key={s.id}
+                  className="rounded-xl bg-slate-800/80 border border-slate-700/60 overflow-hidden transition-all shadow-sm"
+                >
+                  {/* Scenario Summary Header */}
+                  <button
+                    type="button"
+                    onClick={() => toggleExpand(s.id)}
+                    className="w-full text-left p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-750 transition-colors"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-teal-400">
+                          {s.id}
+                        </span>
+                        <h4 className="font-semibold text-sm sm:text-base text-slate-100">
+                          {s.description}
+                        </h4>
+                      </div>
+                      <p className="text-xs text-slate-400 line-clamp-1 italic">
+                        &quot;{s.query}&quot;
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+                      {/* Baseline Status Badge */}
+                      <span
+                        className={`text-xs px-2.5 py-0.5 rounded-full font-medium border flex items-center gap-1 ${
+                          baselinePassed
+                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                            : "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                        }`}
+                      >
+                        Baseline: {baselinePassed ? "Passed" : "Failed"}
+                      </span>
+
+                      {/* Contextual Status Badge */}
+                      <span
+                        className={`text-xs px-2.5 py-0.5 rounded-full font-medium border flex items-center gap-1 ${
+                          contextualPassed
+                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                            : "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                        }`}
+                      >
+                        Contextual: {contextualPassed ? "Passed" : "Failed"}
+                      </span>
+
+                      <svg
+                        className={`w-4 h-4 text-slate-400 transition-transform ${
+                          isExpanded ? "rotate-180" : ""
+                        }`}
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeWidth="2"
+                          d="M19 9l-7 7-7-7"
+                        />
+                      </svg>
+                    </div>
+                  </button>
+
+                  {/* Expanded Scenario Details */}
+                  {isExpanded && (
+                    <div className="p-4 sm:p-5 pt-0 border-t border-slate-700/50 space-y-4 text-xs sm:text-sm bg-slate-850/50">
+                      {/* Query & Expected Memory */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3">
+                        <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-800">
+                          <p className="text-slate-400 font-semibold mb-1">
+                            User Test Query:
+                          </p>
+                          <p className="text-slate-200">{s.query}</p>
+                        </div>
+
+                        <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-800">
+                          <p className="text-slate-400 font-semibold mb-1">
+                            Expected Memory:
+                          </p>
+                          <p className="text-slate-200">
+                            {s.expected_memory || (
+                              <span className="italic text-slate-500">
+                                None (Unrelated query should not match memory)
+                              </span>
+                            )}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Side-by-Side Retrieval Results */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {/* Baseline Result Box */}
+                        <div
+                          className={`p-3 rounded-lg border ${
+                            baselinePassed
+                              ? "bg-slate-900/40 border-emerald-500/30"
+                              : "bg-slate-900/40 border-rose-500/30"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="font-semibold text-slate-300">
+                              Baseline Retrieval
+                            </span>
+                            <span
+                              className={`text-[11px] px-2 py-0.5 rounded font-medium ${
+                                baselinePassed
+                                  ? "text-emerald-300 bg-emerald-500/20"
+                                  : "text-rose-300 bg-rose-500/20"
+                              }`}
+                            >
+                              {baselinePassed ? "Passed" : "Failed"}
+                            </span>
+                          </div>
+                          {s.baseline && s.baseline.length > 0 ? (
+                            <ul className="space-y-1 text-slate-300">
+                              {s.baseline.map((m, i) => (
+                                <li key={i} className="list-disc ml-4">
+                                  {m.content}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="text-slate-500 italic">
+                              No memories retrieved.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Contextual Result Box */}
+                        <div
+                          className={`p-3 rounded-lg border ${
+                            contextualPassed
+                              ? "bg-slate-900/40 border-emerald-500/30"
+                              : "bg-slate-900/40 border-rose-500/30"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="font-semibold text-slate-300">
+                              Contextual Retrieval
+                            </span>
+                            <span
+                              className={`text-[11px] px-2 py-0.5 rounded font-medium ${
+                                contextualPassed
+                                  ? "text-emerald-300 bg-emerald-500/20"
+                                  : "text-rose-300 bg-rose-500/20"
+                              }`}
+                            >
+                              {contextualPassed ? "Passed" : "Failed"}
+                            </span>
+                          </div>
+                          {s.contextual && s.contextual.length > 0 ? (
+                            <ul className="space-y-1 text-slate-300">
+                              {s.contextual.map((m, i) => (
+                                <li key={i} className="list-disc ml-4">
+                                  {m.content}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="text-slate-500 italic">
+                              No memories retrieved.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* ─── 3. Live Backend Diagnostics ──────────────────────────────────── */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-semibold">Live Backend Diagnostics</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Probe live API server availability and memory system connectivity.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRefreshDiag}
+            disabled={loadingDiag}
+            className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs sm:text-sm font-medium px-3 py-1.5 rounded-lg flex items-center gap-2 transition-colors self-start sm:self-auto"
+          >
+            <svg
+              className={`w-3.5 h-3.5 ${loadingDiag ? "animate-spin" : ""}`}
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="2"
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+              />
+            </svg>
+            <span>Check Status</span>
+          </button>
+        </div>
+
+        {/* Live Diagnostics Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
+            <p className="text-xs text-slate-400 font-medium">Backend Server</p>
+            <div className="flex items-center gap-2 mt-2">
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  diagnostics.backend === "online"
+                    ? "bg-emerald-400 animate-pulse"
+                    : diagnostics.backend === "checking"
+                    ? "bg-amber-400 animate-ping"
+                    : "bg-rose-500"
+                }`}
+              ></span>
+              <span className="font-semibold text-sm capitalize text-slate-200">
+                {diagnostics.backend === "online"
+                  ? "Connected (Online)"
+                  : diagnostics.backend === "checking"
+                  ? "Probing..."
+                  : "Offline / Unreachable"}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Target: http://127.0.0.1:8000/health
+            </p>
+          </div>
+
+          <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
+            <p className="text-xs text-slate-400 font-medium">Memory API</p>
+            <div className="flex items-center gap-2 mt-2">
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  diagnostics.memoryApi === "available"
+                    ? "bg-emerald-400"
+                    : diagnostics.memoryApi === "checking"
+                    ? "bg-amber-400"
+                    : "bg-rose-500"
+                }`}
+              ></span>
+              <span className="font-semibold text-sm capitalize text-slate-200">
+                {diagnostics.memoryApi === "available"
+                  ? "Available"
+                  : diagnostics.memoryApi === "checking"
+                  ? "Probing..."
+                  : "Unavailable"}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Route: /memories/{encodeURIComponent("demo_user")}
+            </p>
+          </div>
+
+          <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
+            <p className="text-xs text-slate-400 font-medium">
+              Stored Memories (demo_user)
+            </p>
+            <p className="text-xl font-bold mt-1.5 text-teal-400">
+              {diagnostics.memoryCount !== null ? diagnostics.memoryCount : "—"}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Live records count in store
+            </p>
+          </div>
+        </div>
+
+        {diagnostics.error && (
+          <div className="rounded-lg bg-rose-950/30 border border-rose-800/40 p-3 text-xs text-rose-300">
+            <span className="font-semibold">Diagnostic Note:</span>{" "}
+            {diagnostics.error}
+          </div>
+        )}
+      </section>
+
+      {/* ─── 4. Evaluation Architecture Information ───────────────────────── */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 sm:p-6 text-xs text-slate-400 space-y-2">
+        <h3 className="text-sm font-semibold text-slate-300">
+          Evaluation Architecture &amp; Telemetry Notice
+        </h3>
+        <ul className="list-disc list-inside space-y-1 leading-relaxed">
+          <li>
+            <strong className="text-slate-300">Offline Benchmarking:</strong>{" "}
+            Scenario benchmark suites run offline via{" "}
+            <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded">
+              backend/evaluation/baseline_vs_contextual.py
+            </code>{" "}
+            to measure semantic retrieval improvements against keyword
+            baselines.
+          </li>
+          <li>
+            <strong className="text-slate-300">Telemetry &amp; Tracing:</strong>{" "}
+            In-flight chat telemetry is dispatched to an external PRISM Cloud
+            service (
+            <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded">
+              prism.blockconvey.com
+            </code>
+            ) when configured in backend environment variables.
+          </li>
+          <li>
+            <strong className="text-slate-300">Live Browser Runs:</strong>{" "}
+            Triggering interactive benchmark runs from the browser is currently
+            not supported because no test-runner endpoint is exposed on the
+            FastAPI backend.
+          </li>
+          <li>
+            <strong className="text-slate-300">Quality Scoring:</strong>{" "}
+            Automated qualitative response-scoring APIs are not yet integrated;
+            live diagnostics reflect API connectivity rather than model
+            intelligence.
+          </li>
+        </ul>
+      </section>
     </div>
   );
 }
