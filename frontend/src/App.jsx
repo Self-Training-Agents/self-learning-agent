@@ -23,35 +23,55 @@ function App() {
 
           <button
             onClick={() => setActivePage("dashboard")}
-            className="w-full text-left px-4 py-3 rounded-lg bg-slate-800"
+            className={`w-full text-left px-4 py-3 rounded-lg ${
+              activePage === "dashboard"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:bg-slate-800 hover:text-white"
+            }`}
           >
             Dashboard
           </button>
 
           <button
             onClick={() => setActivePage("chat")}
-            className="w-full text-left px-4 py-3 rounded-lg hover:bg-slate-800"
+            className={`w-full text-left px-4 py-3 rounded-lg ${
+              activePage === "chat"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:bg-slate-800 hover:text-white"
+            }`}
           >
             Chat
           </button>
 
           <button
             onClick={() => setActivePage("evaluation")}
-            className="w-full text-left px-4 py-3 rounded-lg hover:bg-slate-800"
+            className={`w-full text-left px-4 py-3 rounded-lg ${
+              activePage === "evaluation"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:bg-slate-800 hover:text-white"
+            }`}
           >
             Evaluation
           </button>
 
           <button
             onClick={() => setActivePage("memory")}
-            className="w-full text-left px-4 py-3 rounded-lg hover:bg-slate-800"
+            className={`w-full text-left px-4 py-3 rounded-lg ${
+              activePage === "memory"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:bg-slate-800 hover:text-white"
+            }`}
           >
             Memory
           </button>
 
           <button
             onClick={() => setActivePage("learning")}
-            className="w-full text-left px-4 py-3 rounded-lg hover:bg-slate-800"
+            className={`w-full text-left px-4 py-3 rounded-lg ${
+              activePage === "learning"
+                ? "bg-slate-800 text-white"
+                : "text-slate-400 hover:bg-slate-800 hover:text-white"
+            }`}
           >
             Learning History
           </button>
