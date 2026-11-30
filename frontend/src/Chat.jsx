@@ -64,6 +64,16 @@ function Chat() {
 
       const data = await response.json();
 
+      // Safely persist completed interaction count in localStorage
+      try {
+        const raw = localStorage.getItem("agent_completed_interactions");
+        const count = parseInt(raw, 10);
+        const nextCount = isNaN(count) ? 1 : count + 1;
+        localStorage.setItem("agent_completed_interactions", String(nextCount));
+      } catch (storageErr) {
+        console.warn("Could not persist interaction count to localStorage:", storageErr);
+      }
+
       setMessages((prev) => [
         ...prev,
         {

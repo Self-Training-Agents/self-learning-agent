@@ -1,4 +1,5 @@
 import { useState } from "react";
+import Dashboard from "./Dashboard";
 import Chat from "./Chat";
 import Evaluation from "./Evaluation";
 import Memory from "./Memory";
@@ -81,7 +82,7 @@ function App() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 p-10">
+      <main className="flex-1 p-6 sm:p-10 overflow-y-auto">
         {activePage === "chat" ? (
           <Chat />
         ) : activePage === "evaluation" ? (
@@ -91,71 +92,7 @@ function App() {
         ) : activePage === "learning" ? (
           <LearningHistory />
         ) : (
-          <>
-
-        <h2 className="text-4xl font-bold">
-          Agent Dashboard
-        </h2>
-
-        <p className="mt-2 text-slate-400">
-          Monitor your agent, evaluate its performance,
-          and improve its future responses.
-        </p>
-
-        {/* Stats */}
-        <div className="grid grid-cols-3 gap-6 mt-8">
-
-          <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-            <p className="text-slate-400">
-              Total Interactions
-            </p>
-
-            <h3 className="text-3xl font-bold mt-2">
-              0
-            </h3>
-          </div>
-
-          <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-            <p className="text-slate-400">
-              Evaluations
-            </p>
-
-            <h3 className="text-3xl font-bold mt-2">
-              0
-            </h3>
-          </div>
-
-          <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-            <p className="text-slate-400">
-              Learning Updates
-            </p>
-
-            <h3 className="text-3xl font-bold mt-2">
-              0
-            </h3>
-          </div>
-
-        </div>
-
-        {/* Agent Status */}
-        <div className="mt-8 rounded-xl border border-slate-800 bg-slate-900 p-6">
-
-          <h3 className="text-xl font-semibold">
-            Agent Status
-          </h3>
-
-          <div className="flex items-center gap-3 mt-5">
-
-            <span className="h-3 w-3 rounded-full bg-green-500"></span>
-
-            <span className="text-slate-300">
-              Agent is ready
-            </span>
-
-          </div>
-
-        </div>
-        </>
+          <Dashboard onNavigate={setActivePage} />
         )}
       </main>
 
