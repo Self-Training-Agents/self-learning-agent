@@ -180,23 +180,23 @@ function Memory() {
   });
 
   return (
-    <div className="min-h-screen bg-slate-950 text-white p-4 sm:p-8">
+    <div className="max-w-6xl mx-auto">
       {/* Page Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6 sm:mb-8">
-        <div>
-          <h1 className="text-3xl sm:text-4xl font-bold mb-2">Agent Memory</h1>
+        <div className="min-w-0">
+          <h1 className="text-2xl sm:text-3xl lg:text-4xl font-bold mb-1.5 sm:mb-2">Agent Memory</h1>
           <p className="text-slate-400 text-sm sm:text-base">
             View and explore long-term memories extracted and saved by your AI agent.
           </p>
         </div>
 
         {/* User Switcher & Refresh Controls */}
-        <div className="flex items-center gap-3">
-          <form onSubmit={handleUserSubmit} className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          <form onSubmit={handleUserSubmit} className="flex items-center gap-2 min-w-0">
             <label htmlFor="userIdInput" className="sr-only">
               User ID
             </label>
-            <div className="relative">
+            <div className="relative min-w-0">
               <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500 text-xs">
                 User:
               </span>
@@ -211,7 +211,7 @@ function Memory() {
             </div>
             <button
               type="submit"
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors"
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0"
             >
               Switch
             </button>
@@ -323,7 +323,9 @@ function Memory() {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search memories by content, scope, keyword, or source..."
-            className="w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 pr-4 py-2.5 text-sm sm:text-base text-white placeholder-slate-500 outline-none focus:border-teal-500 transition-colors"
+            className={`w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 py-2.5 text-sm sm:text-base text-white placeholder-slate-500 outline-none focus:border-teal-500 transition-colors ${
+              searchQuery ? "pr-14" : "pr-4"
+            }`}
           />
           {searchQuery && (
             <button
@@ -468,13 +470,13 @@ function Memory() {
                     </div>
 
                     {/* Memory Content */}
-                    <p className="text-slate-100 text-sm sm:text-base font-medium leading-relaxed mb-3">
+                    <p className="text-slate-100 text-sm sm:text-base font-medium leading-relaxed mb-3 break-words">
                       {mem.content}
                     </p>
 
                     {/* Source context if available */}
                     {mem.source && mem.source !== mem.content && (
-                      <p className="text-xs text-slate-400/90 italic mb-3 bg-slate-900/40 p-2 rounded-md border border-slate-800">
+                      <p className="text-xs text-slate-400/90 italic mb-3 bg-slate-900/40 p-2 rounded-md border border-slate-800 break-words">
                         &quot;{mem.source}&quot;
                       </p>
                     )}

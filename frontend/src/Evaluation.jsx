@@ -165,10 +165,10 @@ function Evaluation() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-white p-4 sm:p-8 space-y-8">
+    <div className="max-w-6xl mx-auto space-y-6 sm:space-y-8">
       {/* Page Header */}
       <div>
-        <h1 className="text-3xl sm:text-4xl font-bold mb-2">
+        <h1 className="text-2xl sm:text-3xl lg:text-4xl font-bold mb-1.5 sm:mb-2">
           Agent Evaluation &amp; Benchmarks
         </h1>
         <p className="text-slate-400 text-sm sm:text-base">
@@ -278,7 +278,7 @@ function Evaluation() {
         </div>
 
         {/* Search and Filters */}
-        <div className="flex flex-col sm:flex-row gap-3 pt-1">
+        <div className="flex flex-col lg:flex-row lg:items-center gap-3 pt-1">
           <div className="relative flex-1">
             <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
               <svg
@@ -383,23 +383,23 @@ function Evaluation() {
                   <button
                     type="button"
                     onClick={() => toggleExpand(s.id)}
-                    className="w-full text-left p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-750 transition-colors"
+                    className="w-full text-left p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-750 transition-colors"
                   >
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-teal-400">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-teal-400 shrink-0">
                           {s.id}
                         </span>
-                        <h4 className="font-semibold text-sm sm:text-base text-slate-100">
+                        <h4 className="font-semibold text-sm sm:text-base text-slate-100 break-words">
                           {s.description}
                         </h4>
                       </div>
-                      <p className="text-xs text-slate-400 line-clamp-1 italic">
+                      <p className="text-xs text-slate-400 line-clamp-1 italic break-words">
                         &quot;{s.query}&quot;
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto shrink-0">
                       {/* Baseline Status Badge */}
                       <span
                         className={`text-xs px-2.5 py-0.5 rounded-full font-medium border flex items-center gap-1 ${
@@ -666,7 +666,7 @@ function Evaluation() {
           <li>
             <strong className="text-slate-300">Offline Benchmarking:</strong>{" "}
             Scenario benchmark suites run offline via{" "}
-            <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded">
+            <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded break-all">
               backend/evaluation/baseline_vs_contextual.py
             </code>{" "}
             to measure semantic retrieval improvements against keyword
@@ -676,7 +676,7 @@ function Evaluation() {
             <strong className="text-slate-300">Telemetry &amp; Tracing:</strong>{" "}
             In-flight chat telemetry is dispatched to an external PRISM Cloud
             service (
-            <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded">
+            <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded break-all">
               prism.blockconvey.com
             </code>
             ) when configured in backend environment variables.

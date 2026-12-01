@@ -184,11 +184,11 @@ function Dashboard({ onNavigate }) {
   const recentActivities = activityEvents.slice(0, 5);
 
   return (
-    <div className="space-y-8">
+    <div className="max-w-6xl mx-auto space-y-6 sm:space-y-8">
       {/* ─── Header & Refresh ──────────────────────────────────────────────── */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-3xl sm:text-4xl font-bold mb-2">Agent Dashboard</h1>
+        <div className="min-w-0">
+          <h1 className="text-2xl sm:text-3xl lg:text-4xl font-bold mb-1.5 sm:mb-2">Agent Dashboard</h1>
           <p className="text-slate-400 text-sm sm:text-base">
             Live overview of agent health, stored knowledge, benchmark evaluations, and activity.
           </p>
@@ -218,11 +218,11 @@ function Dashboard({ onNavigate }) {
       </div>
 
       {/* ─── Agent Status Card ─────────────────────────────────────────────── */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 sm:p-6 shadow-sm">
+      <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
             <span
-              className={`h-3.5 w-3.5 rounded-full shrink-0 ${
+              className={`h-3.5 w-3.5 rounded-full shrink-0 mt-1 sm:mt-0 ${
                 backendStatus === "online"
                   ? "bg-emerald-500 animate-pulse"
                   : backendStatus === "checking"
@@ -231,9 +231,9 @@ function Dashboard({ onNavigate }) {
               }`}
             ></span>
 
-            <div>
-              <h2 className="text-lg font-semibold text-slate-100 flex items-center gap-2">
-                Agent Status:{" "}
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-semibold text-slate-100 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span>Agent Status:</span>
                 <span
                   className={
                     backendStatus === "online"
@@ -250,13 +250,13 @@ function Dashboard({ onNavigate }) {
                     : "Offline / Unreachable"}
                 </span>
               </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
+              <p className="text-xs text-slate-400 mt-0.5 break-words">
                 {backendDetails || "Connecting to FastAPI backend..."}
               </p>
             </div>
           </div>
 
-          <span className="text-xs px-2.5 py-1 rounded-md font-mono bg-slate-800 border border-slate-700 text-slate-400 self-start sm:self-auto">
+          <span className="text-xs px-2.5 py-1 rounded-md font-mono bg-slate-800 border border-slate-700 text-slate-400 self-start sm:self-auto shrink-0 max-w-full break-all">
             http://127.0.0.1:8000
           </span>
         </div>
@@ -267,9 +267,9 @@ function Dashboard({ onNavigate }) {
         {/* 1. Chat Interactions */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center justify-between gap-2 mb-1">
               <span className="text-slate-400 text-sm font-medium">Chat Interactions</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400 font-mono">
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400 font-mono whitespace-nowrap shrink-0">
                 Local
               </span>
             </div>
@@ -285,9 +285,9 @@ function Dashboard({ onNavigate }) {
         {/* 2. Benchmark Scenarios */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center justify-between gap-2 mb-1">
               <span className="text-slate-400 text-sm font-medium">Benchmark Scenarios</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono">
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono whitespace-nowrap shrink-0">
                 Offline
               </span>
             </div>
@@ -303,9 +303,9 @@ function Dashboard({ onNavigate }) {
         {/* 3. Knowledge Acquired */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center justify-between gap-2 mb-1">
               <span className="text-slate-400 text-sm font-medium">Knowledge Acquired</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono">
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono whitespace-nowrap shrink-0">
                 Live Store
               </span>
             </div>
@@ -321,9 +321,9 @@ function Dashboard({ onNavigate }) {
         {/* 4. Memory Refinements */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center justify-between gap-2 mb-1">
               <span className="text-slate-400 text-sm font-medium">Memory Refinements</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300 font-mono">
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300 font-mono whitespace-nowrap shrink-0">
                 Evolution
               </span>
             </div>
@@ -519,7 +519,7 @@ function Dashboard({ onNavigate }) {
                   </span>
                 </div>
 
-                <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+                <p className="text-xs sm:text-sm text-slate-200 leading-relaxed break-words">
                   {ev.content}
                 </p>
               </div>

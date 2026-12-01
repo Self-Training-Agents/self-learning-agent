@@ -213,23 +213,23 @@ function LearningHistory() {
   });
 
   return (
-    <div className="min-h-screen bg-slate-950 text-white p-4 sm:p-8">
+    <div className="max-w-6xl mx-auto">
       {/* Page Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6 sm:mb-8">
-        <div>
-          <h1 className="text-3xl sm:text-4xl font-bold mb-2">Learning History</h1>
+        <div className="min-w-0">
+          <h1 className="text-2xl sm:text-3xl lg:text-4xl font-bold mb-1.5 sm:mb-2">Learning History</h1>
           <p className="text-slate-400 text-sm sm:text-base">
             Track knowledge acquisition, updates, and contextual memory usage over time.
           </p>
         </div>
 
         {/* User Switcher and Refresh */}
-        <div className="flex items-center gap-3">
-          <form onSubmit={handleUserSubmit} className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          <form onSubmit={handleUserSubmit} className="flex items-center gap-2 min-w-0">
             <label htmlFor="userIdInput" className="sr-only">
               User ID
             </label>
-            <div className="relative">
+            <div className="relative min-w-0">
               <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500 text-xs">
                 User:
               </span>
@@ -244,7 +244,7 @@ function LearningHistory() {
             </div>
             <button
               type="submit"
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors"
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0"
             >
               Switch
             </button>
@@ -492,7 +492,7 @@ function LearningHistory() {
                     </span>
                   </div>
 
-                  <p className="text-sm sm:text-base font-medium text-slate-100 leading-relaxed mt-2">
+                  <p className="text-sm sm:text-base font-medium text-slate-100 leading-relaxed mt-2 break-words">
                     {ev.content}
                   </p>
                 </div>
