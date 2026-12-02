@@ -1,24 +1,58 @@
-import os
+import hashlib
 import json
 import logging
-import tempfile
+import os
 from typing import List, Dict, Any, Optional
 
+from backend.config import is_gemini_configured, MAX_INGEST_BYTES, INGEST_ALLOWED_DIR
+from backend.db.database import db_manager, utc_now
 from backend.rag.document_loader import DocumentLoader
 from backend.rag.chunker import TextChunker
 from backend.retrieval.contextual_retrieval import detect_context, meaningful_words, CONTEXT_MAP, keyword_matches
-from backend.config import is_gemini_configured
 
 logger = logging.getLogger("self_learning_agent.rag")
 
-RAG_STORAGE_FILE = "data/rag_store.json"
+ALLOWED_INGEST_EXTENSIONS = {".txt", ".md", ".docx", ".pdf"}
+
+
+def validate_ingest_path(file_path: str) -> str:
+    """
+    Validate file path against path traversal, disallowed extensions, and file-size bounds.
+    Returns resolved canonical realpath.
+    """
+    if not file_path or not file_path.strip():
+        raise ValueError("File path cannot be empty.")
+
+    resolved = os.path.realpath(file_path.strip())
+
+    if INGEST_ALLOWED_DIR:
+        allowed_root = os.path.realpath(INGEST_ALLOWED_DIR)
+        if not (resolved == allowed_root or resolved.startswith(allowed_root + os.sep)):
+            raise PermissionError("File path is outside the allowed ingestion directory.")
+
+    if not os.path.exists(resolved) or not os.path.isfile(resolved):
+        raise FileNotFoundError(f"File not found: {file_path}")
+
+    ext = os.path.splitext(resolved)[1].lower()
+    if ext not in ALLOWED_INGEST_EXTENSIONS:
+        raise ValueError(f"Unsupported file format '{ext}'. Allowed: {sorted(ALLOWED_INGEST_EXTENSIONS)}")
+
+    size = os.path.getsize(resolved)
+    if size == 0:
+        raise ValueError("Cannot ingest an empty file.")
+    if size > MAX_INGEST_BYTES:
+        raise ValueError(f"File exceeds maximum allowed size of {MAX_INGEST_BYTES} bytes.")
+
+    return resolved
 
 
 class RAGPipeline:
     """
-    RAG Pipeline Component: Main Orchestrator.
-    Separates Document Ingestion from Query Retrieval.
+    RAG Pipeline Component backed by SQLite vector chunk storage.
+    Supports safe document ingestion, deduplication, deletion, semantic retrieval,
+    contextual reranking, and offline keyword-overlap fallback.
     """
+
     def __init__(
         self,
         chunk_size: int = 500,
@@ -27,91 +61,152 @@ class RAGPipeline:
     ):
         self.loader = DocumentLoader()
         self.chunker = TextChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-        self._storage_file = storage_file
-        self.store = self._load_store()
+        self._legacy_storage_file = storage_file
 
-    @property
-    def storage_file(self) -> str:
-        return self._storage_file or os.getenv("RAG_STORAGE_FILE", RAG_STORAGE_FILE)
-
-    def _load_store(self) -> List[Dict[str, Any]]:
-        path = self.storage_file
-        if not os.path.exists(path):
-            return []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else []
-        except (json.JSONDecodeError, OSError):
-            return []
-
-    def _save_store(self) -> None:
-        path = self.storage_file
-        dir_name = os.path.dirname(path) or "."
-        os.makedirs(dir_name, exist_ok=True)
-        temp_fd, temp_path = tempfile.mkstemp(dir=dir_name, prefix="rag_", suffix=".tmp")
-        try:
-            with open(temp_fd, "w", encoding="utf-8") as f:
-                json.dump(self.store, f, indent=2, ensure_ascii=False)
-            os.replace(temp_path, path)
-        except Exception as e:
-            if os.path.exists(temp_path):
+    def _load_chunks_from_db(self) -> List[Dict[str, Any]]:
+        with db_manager.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT document_id, chunk_id, source, text, embedding_json
+                FROM document_chunks
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            chunks = []
+            for r in rows:
                 try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
-            raise e
+                    emb = json.loads(r["embedding_json"])
+                except json.JSONDecodeError:
+                    emb = []
+                chunks.append({
+                    "document_id": r["document_id"],
+                    "chunk_id": r["chunk_id"],
+                    "source": r["source"],
+                    "text": r["text"],
+                    "embedding": emb if isinstance(emb, list) else [],
+                })
+            return chunks
+
+    def list_documents(self) -> List[Dict[str, Any]]:
+        """List all ingested documents and their metadata."""
+        with db_manager.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT document_id, filename, source_path, doc_type, chunk_count, created_at
+                FROM documents
+                ORDER BY created_at DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_document(self, filename: str) -> bool:
+        """Remove an ingested document and its chunks by filename."""
+        if not filename or not filename.strip():
+            return False
+        with db_manager.transaction() as conn:
+            cur = conn.execute("DELETE FROM documents WHERE filename = ?", (filename.strip(),))
+            return cur.rowcount > 0
 
     def ingest_document(self, file_path: str) -> bool:
         """
-        DOCUMENT -> LOAD -> CHUNK -> GEMINI EMBEDDING -> LOCAL VECTOR STORAGE
+        DOCUMENT -> VALIDATE -> LOAD -> CHUNK -> GEMINI EMBEDDING -> SQLITE STORAGE
         """
         try:
-            doc = self.loader.load(file_path)
+            safe_path = validate_ingest_path(file_path)
+            doc = self.loader.load(safe_path)
         except Exception as e:
-            logger.error(f"Error loading {file_path}: {e}")
+            logger.error(f"Document validation/loading failed for {file_path}: {e}")
             return False
 
         file_name = doc["filename"]
-        if any(chunk.get("source") == file_name for chunk in self.store):
-            logger.info(f"Document {file_name} is already ingested. Skipping.")
-            return True
+        content_hash = hashlib.sha256(doc["text"].encode("utf-8")).hexdigest()
+
+        # Check duplicate document by filename or identical content hash
+        with db_manager.read_connection() as conn:
+            existing = conn.execute(
+                "SELECT document_id FROM documents WHERE filename = ? OR content_hash = ?",
+                (file_name, content_hash),
+            ).fetchone()
+            if existing:
+                logger.info(f"Document '{file_name}' (or identical content) already ingested. Skipping.")
+                return True
 
         chunks = self.chunker.chunk_document(doc)
         if not chunks:
             logger.warning(f"No extractable chunks in {file_path}.")
             return False
 
+        # Deduplicate identical chunk texts within the same document
+        unique_chunks = []
+        seen_texts = set()
+        for c in chunks:
+            norm = c["text"].strip()
+            if norm and norm not in seen_texts:
+                seen_texts.add(norm)
+                unique_chunks.append(c)
+
         if not is_gemini_configured():
             logger.warning("Gemini is not configured; cannot generate embeddings for ingestion.")
             return False
 
         from backend.retrieval.embeddings import get_embeddings
-        texts_to_embed = [c["text"] for c in chunks]
+        texts_to_embed = [c["text"] for c in unique_chunks]
         try:
             vectors = get_embeddings(texts_to_embed)
         except Exception as e:
             logger.error(f"Error generating embeddings for {file_path}: {e}")
             return False
 
-        for i, chunk in enumerate(chunks):
-            chunk["embedding"] = vectors[i]
-            self.store.append(chunk)
+        now = utc_now()
+        with db_manager.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO documents (document_id, filename, source_path, doc_type, content_hash, chunk_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    doc["document_id"],
+                    file_name,
+                    safe_path,
+                    doc["type"],
+                    content_hash,
+                    len(unique_chunks),
+                    now,
+                ),
+            )
+            for i, chunk in enumerate(unique_chunks):
+                conn.execute(
+                    """
+                    INSERT INTO document_chunks (document_id, chunk_id, source, text, embedding_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        doc["document_id"],
+                        i,
+                        chunk["source"],
+                        chunk["text"],
+                        json.dumps(vectors[i]),
+                        now,
+                    ),
+                )
 
-        self._save_store()
-        logger.info(f"Successfully ingested {len(chunks)} chunks from {doc['filename']}")
+        logger.info(f"Successfully ingested {len(unique_chunks)} chunks from {file_name}")
         return True
 
     def query(self, query_text: str, top_k: int = 3, top_n_candidates: int = 10) -> List[Dict[str, Any]]:
         """
-        QUERY -> EMBEDDING -> SEMANTIC SIMILARITY -> CANDIDATE CHUNKS -> CONTEXTUAL RERANKING -> TOP RELEVANT CHUNKS
+        QUERY -> EMBEDDING -> SEMANTIC SIMILARITY -> CONTEXTUAL RERANKING -> TOP RELEVANT CHUNKS
         """
-        if not query_text or not query_text.strip() or not self.store:
+        if not query_text or not query_text.strip():
+            return []
+
+        chunks = self._load_chunks_from_db()
+        if not chunks:
             return []
 
         if not is_gemini_configured():
             logger.debug("Gemini not configured; falling back to text matching for RAG query.")
-            return self._fallback_text_query(query_text, top_k)
+            return self._fallback_text_query(query_text, chunks, top_k)
 
         from backend.retrieval.embeddings import get_embedding
         from backend.retrieval.semantic_search import cosine_similarity
@@ -120,22 +215,23 @@ class RAGPipeline:
             query_vector = get_embedding(query_text)
         except Exception as e:
             logger.warning(f"Error generating query embedding ({e}); falling back to text matching.")
-            return self._fallback_text_query(query_text, top_k)
+            return self._fallback_text_query(query_text, chunks, top_k)
 
         scored_chunks = []
-        for chunk in self.store:
-            if "embedding" not in chunk or not chunk["embedding"]:
+        for chunk in chunks:
+            emb = chunk.get("embedding")
+            if not emb:
                 continue
-            sim = cosine_similarity(query_vector, chunk["embedding"])
+            sim = cosine_similarity(query_vector, emb)
             scored_chunks.append({
                 "chunk": chunk,
-                "semantic_score": sim
+                "semantic_score": sim,
             })
 
         scored_chunks.sort(key=lambda x: x["semantic_score"], reverse=True)
         candidates = scored_chunks[:top_n_candidates]
         if not candidates:
-            return self._fallback_text_query(query_text, top_k)
+            return self._fallback_text_query(query_text, chunks, top_k)
 
         detected_contexts = detect_context(query_text)
         query_words = meaningful_words(query_text)
@@ -162,24 +258,33 @@ class RAGPipeline:
         final_results = []
         for c in reranked:
             context_score = (c["raw_context"] / max_context) if max_context > 0 else 0.0
+            # Filter clearly irrelevant chunks when there's zero word overlap and low similarity
+            if c["raw_context"] == 0.0 and c["semantic_score"] < 0.30:
+                continue
+
             final_score = (SEMANTIC_WEIGHT * c["semantic_score"]) + (CONTEXT_WEIGHT * context_score)
             final_results.append({
                 "text": c["chunk"]["text"],
                 "source": c["chunk"]["source"],
                 "chunk_id": c["chunk"]["chunk_id"],
                 "semantic_score": c["semantic_score"],
-                "final_score": final_score
+                "final_score": final_score,
             })
 
         final_results.sort(key=lambda x: x["final_score"], reverse=True)
         return final_results[:top_k]
 
-    def _fallback_text_query(self, query_text: str, top_k: int) -> List[Dict[str, Any]]:
+    def _fallback_text_query(
+        self,
+        query_text: str,
+        chunks: List[Dict[str, Any]],
+        top_k: int,
+    ) -> List[Dict[str, Any]]:
         query_words = meaningful_words(query_text)
         if not query_words:
             return []
         matches = []
-        for chunk in self.store:
+        for chunk in chunks:
             text = chunk.get("text", "")
             words = meaningful_words(text)
             overlap = len(query_words & words)

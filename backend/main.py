@@ -1,39 +1,92 @@
-import time
-import os
-import uuid
 import logging
-from typing import List, Optional, Dict, Any
+import os
+import re
+import time
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, field_validator
 
-from backend.config import is_gemini_configured
 from backend.agent.agent import run_agent
-from backend.memory.memory_extractor import extract_memory
-from backend.memory.memory_store import save_memory, load_memories, mark_memory_used
-from backend.retrieval.semantic_search import combined_rerank_search
-from backend.rag.rag_pipeline import RAGPipeline
-from backend.learning.feedback_store import FeedbackStore, InteractionStore, DuplicateFeedbackError
+from backend.config import (
+    API_AUTH_TOKEN,
+    GeminiAPIError,
+    GeminiConfigError,
+    GeminiRateLimitError,
+    GeminiTimeoutError,
+    MAX_INPUT_CHARS,
+    is_gemini_configured,
+    sanitize_error_message,
+)
+from backend.db.database import db_manager
+from backend.db.migrations import migrate_json_to_sqlite
+from backend.learning.feedback_store import DuplicateFeedbackError, FeedbackStore, InteractionStore
 from backend.learning.learning_history import LearningHistoryStore
 from backend.learning.self_learning import SelfLearningOptimizer
+from backend.memory.memory_extractor import extract_memory
+from backend.memory.memory_store import (
+    SessionStore,
+    delete_memory,
+    load_memories,
+    mark_memory_used,
+    save_memory,
+)
+from backend.rag.rag_pipeline import RAGPipeline, validate_ingest_path
+from backend.retrieval.semantic_search import combined_rerank_search
 
 # ─── Logging Setup ────────────────────────────────────────────────────────────
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("self_learning_agent.api")
+
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_.\-@]{1,64}$")
+
+
+def _validate_identifier(val: str, field_name: str = "identifier") -> str:
+    cleaned = (val or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be blank")
+    if not _SAFE_ID_RE.match(cleaned):
+        raise ValueError(
+            f"{field_name} contains invalid characters or exceeds 64 characters "
+            "(allowed: alphanumeric, _, ., -, @)"
+        )
+    return cleaned
+
+
+# ─── Lifespan ─────────────────────────────────────────────────────────────────
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db_manager.ensure_initialized()
+    # Migrate any legacy JSON files only if DB is not a temporary test DB
+    if os.path.exists("data/memory.json") or os.path.exists("data/feedback_store.json"):
+        try:
+            migrate_json_to_sqlite(db_manager)
+        except Exception as e:
+            logger.warning(f"Legacy JSON migration warning: {sanitize_error_message(e)}")
+    yield
+
 
 # ─── FastAPI App ──────────────────────────────────────────────────────────────
 
 app = FastAPI(
     title="Self-Learning Personal AI Agent",
-    description="An AI agent backend featuring memory extraction, contextual retrieval, RAG, feedback-driven learning, and validation.",
-    version="2.2.0"
+    description=(
+        "A hardened AI agent backend featuring SQLite persistence, memory extraction, "
+        "contextual retrieval, RAG, feedback collection, before-vs-after response evaluation, "
+        "and validated behavioral self-improvement."
+    ),
+    version="2.3.0",
+    lifespan=lifespan,
 )
 
 # ─── CORS ─────────────────────────────────────────────────────────────────────
@@ -50,11 +103,56 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# ─── Request ID & Structured Logging Middleware ───────────────────────────────
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        logger.error(f"[{request_id}] Unhandled middleware error: {sanitize_error_message(exc)}")
+        raise
+    duration_ms = int((time.perf_counter() - start) * 1000)
+    response.headers["X-Request-ID"] = request_id
+    logger.info(f"[{request_id}] {request.method} {request.url.path} -> {response.status_code} ({duration_ms}ms)")
+    return response
+
+
+# ─── Optional API Auth Dependency ─────────────────────────────────────────────
+
+def verify_api_auth(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """
+    Enforce Bearer/X-API-Key authentication when API_AUTH_TOKEN is configured.
+    When API_AUTH_TOKEN is unset, local demonstration mode remains accessible.
+    """
+    configured_token = os.getenv("API_AUTH_TOKEN", API_AUTH_TOKEN).strip()
+    if not configured_token:
+        return
+
+    supplied = ""
+    if x_api_key:
+        supplied = x_api_key.strip()
+    elif authorization and authorization.lower().startswith("bearer "):
+        supplied = authorization[7:].strip()
+
+    if supplied != configured_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing authentication credentials.",
+        )
+
+
 # ─── Exception Handlers ───────────────────────────────────────────────────────
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    logger.warning(f"Request validation error on {request.url.path}: {exc}")
+    logger.warning(f"Request validation error on {request.url.path}")
     errors = []
     for err in exc.errors():
         clean_err = dict(err)
@@ -66,8 +164,8 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
             "error": "Validation Error",
-            "detail": errors
-        }
+            "detail": errors,
+        },
     )
 
 
@@ -77,25 +175,27 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         status_code=exc.status_code,
         content={
             "error": "Request Error",
-            "detail": exc.detail
-        }
+            "detail": sanitize_error_message(exc.detail),
+        },
     )
 
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled exception on {request.url.path}: {exc}", exc_info=True)
+    logger.error(f"Unhandled exception on {request.url.path}: {sanitize_error_message(exc)}")
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={
             "error": "Internal Server Error",
-            "detail": "An unexpected server error occurred. Please check server logs."
-        }
+            "detail": "An unexpected server error occurred. Please check server logs.",
+        },
     )
+
 
 # ─── Global Pipeline & Stores ─────────────────────────────────────────────────
 
 rag = RAGPipeline()
+session_store = SessionStore()
 interaction_store = InteractionStore()
 feedback_store = FeedbackStore()
 learning_history_store = LearningHistoryStore()
@@ -103,9 +203,11 @@ optimizer = SelfLearningOptimizer(
     feedback_store=feedback_store,
     history_store=learning_history_store,
 )
+# Legacy attribute retained for test compatibility
 sessions: Dict[str, List[Dict[str, str]]] = {}
 
 # ─── Request / Response Models ───────────────────────────────────────────────
+
 
 class Message(BaseModel):
     role: str
@@ -124,6 +226,8 @@ class Message(BaseModel):
     def validate_content(cls, v: str) -> str:
         if not v or not v.strip():
             raise ValueError("Message content cannot be empty")
+        if len(v) > MAX_INPUT_CHARS:
+            raise ValueError(f"Message content exceeds maximum length of {MAX_INPUT_CHARS} characters")
         return v.strip()
 
 
@@ -135,10 +239,10 @@ class EvaluationConfig(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    user_id: str = Field(default="demo_user", min_length=1)
-    session_id: str = Field(default="default", min_length=1)
-    messages: Optional[List[Message]] = None
-    message: Optional[str] = None
+    user_id: str = Field(default="demo_user", min_length=1, max_length=64)
+    session_id: str = Field(default="default", min_length=1, max_length=64)
+    messages: Optional[List[Message]] = Field(default=None, max_length=50)
+    message: Optional[str] = Field(default=None, max_length=MAX_INPUT_CHARS)
     use_rag: Optional[bool] = True
     use_memory: Optional[bool] = True
     evaluation: Optional[EvaluationConfig] = None
@@ -146,10 +250,7 @@ class ChatRequest(BaseModel):
     @field_validator("user_id", "session_id")
     @classmethod
     def clean_ids(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("Identifier cannot be blank")
-        return cleaned
+        return _validate_identifier(v, "Identifier")
 
 
 class ChatResponse(BaseModel):
@@ -163,7 +264,7 @@ class ChatResponse(BaseModel):
 
 
 class IngestRequest(BaseModel):
-    file_path: str = Field(min_length=1)
+    file_path: str = Field(min_length=1, max_length=1024)
 
 
 class IngestResponse(BaseModel):
@@ -172,13 +273,20 @@ class IngestResponse(BaseModel):
 
 
 class FeedbackRequest(BaseModel):
-    interaction_id: Optional[str] = None
-    query: Optional[str] = None
-    response: Optional[str] = None
+    interaction_id: Optional[str] = Field(default=None, max_length=128)
+    query: Optional[str] = Field(default=None, max_length=MAX_INPUT_CHARS)
+    response: Optional[str] = Field(default=None, max_length=MAX_INPUT_CHARS * 2)
     rating: str
-    comment: Optional[str] = None
-    user_id: Optional[str] = "demo_user"
-    session_id: Optional[str] = "default"
+    comment: Optional[str] = Field(default=None, max_length=2000)
+    user_id: Optional[str] = Field(default="demo_user", max_length=64)
+    session_id: Optional[str] = Field(default="default", max_length=64)
+
+    @field_validator("user_id", "session_id")
+    @classmethod
+    def validate_opt_ids(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _validate_identifier(v, "Identifier")
 
 
 class FeedbackResponse(BaseModel):
@@ -190,6 +298,7 @@ class FeedbackResponse(BaseModel):
 
 class OptimizationTriggerRequest(BaseModel):
     limit: Optional[int] = Field(default=10, ge=1, le=100)
+    use_live_llm: Optional[bool] = None
 
 
 class OptimizationTriggerResponse(BaseModel):
@@ -205,70 +314,78 @@ def root():
     return {
         "status": "online",
         "service": "self-learning-agent",
-        "version": "2.2.0",
-        "gemini_configured": is_gemini_configured()
+        "version": "2.3.0",
+        "gemini_configured": is_gemini_configured(),
+        "storage": "sqlite",
     }
 
 
 @app.get("/health")
 def health():
+    db_ok = True
+    try:
+        db_manager.ensure_initialized()
+    except Exception:
+        db_ok = False
     return {
-        "status": "healthy",
-        "gemini_configured": is_gemini_configured()
+        "status": "healthy" if db_ok else "degraded",
+        "database": "connected" if db_ok else "error",
+        "gemini_configured": is_gemini_configured(),
     }
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(verify_api_auth)])
 def chat(request: ChatRequest):
     """
-    Main chat endpoint.
-    1. Validate input & manage session history
-    2. Extract & store long-term memory
-    3. Retrieve relevant memories & mark usage
-    4. Retrieve relevant RAG document chunks
-    5. Apply validated behavioral guidelines & run Gemini agent
-    6. Persist interaction for feedback tracking
+    Main chat endpoint backed by persistent SQLite sessions, memories, RAG,
+    and validated behavioral guidance.
     """
     start_time = time.perf_counter()
 
     if request.message and request.message.strip():
         user_msg = request.message.strip()
-        if request.session_id not in sessions:
-            sessions[request.session_id] = []
-        sessions[request.session_id].append({"role": "user", "content": user_msg})
-        messages = sessions[request.session_id]
+        if len(user_msg) > MAX_INPUT_CHARS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Message exceeds maximum length of {MAX_INPUT_CHARS} characters.",
+            )
+        messages = session_store.append_messages(
+            request.user_id,
+            request.session_id,
+            [{"role": "user", "content": user_msg}],
+        )
         latest_user_msg = user_msg
 
     elif request.messages and len(request.messages) > 0:
         messages = [{"role": m.role, "content": m.content} for m in request.messages]
         latest_user_msg = next(
             (m["content"] for m in reversed(messages) if m["role"] == "user"),
-            ""
+            "",
         )
         if not latest_user_msg:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Messages array must contain at least one user message."
+                detail="Messages array must contain at least one user message.",
             )
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Provide either a non-empty 'message' string or 'messages' list."
+            detail="Provide either a non-empty 'message' string or 'messages' list.",
         )
 
-    # 1. Extract and save long-term memory
+    # 1. Extract & save long-term memory
     extracted = None
     if request.use_memory and latest_user_msg:
         try:
             extracted = extract_memory(latest_user_msg)
             if extracted and extracted.get("should_remember") and extracted.get("content"):
                 save_memory(request.user_id, extracted)
-                logger.info(f"Saved memory for user {request.user_id}: {extracted.get('content')}")
+                logger.info(f"Saved memory for user {request.user_id}")
         except Exception as e:
-            logger.warning(f"Memory extraction failed gracefully: {e}")
+            logger.warning(f"Memory extraction failed gracefully: {sanitize_error_message(e)}")
             extracted = None
 
-    # 2. Retrieve relevant memories
+    # 2. Retrieve relevant memories (session-aware + conflict-resolved)
     memories = []
     memories_used = []
     if request.use_memory and latest_user_msg:
@@ -276,7 +393,8 @@ def chat(request: ChatRequest):
             ranked = combined_rerank_search(
                 user_id=request.user_id,
                 query=latest_user_msg,
-                top_k=5
+                top_k=5,
+                session_messages=messages,
             )
             memories = [r["memory"] for r in ranked if "memory" in r]
             memories_used = [m.get("content", "") for m in memories if m.get("content")]
@@ -284,7 +402,7 @@ def chat(request: ChatRequest):
             for content in memories_used:
                 mark_memory_used(request.user_id, content)
         except Exception as e:
-            logger.warning(f"Memory retrieval failed gracefully: {e}")
+            logger.warning(f"Memory retrieval failed gracefully: {sanitize_error_message(e)}")
             memories = []
             memories_used = []
 
@@ -300,16 +418,16 @@ def chat(request: ChatRequest):
                 for r in rag_results
             ]
         except Exception as e:
-            logger.warning(f"RAG retrieval failed gracefully: {e}")
+            logger.warning(f"RAG retrieval failed gracefully: {sanitize_error_message(e)}")
             rag_chunks = []
             rag_chunks_used = []
 
-    # 4. Check model configuration & run agent with active accepted guidance
+    # 4. Check model configuration & run agent with active validated guidance
     if not is_gemini_configured():
         logger.error("Request rejected: GEMINI_API_KEY is not configured.")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Gemini API is not configured. Please set GEMINI_API_KEY in your environment."
+            detail="Gemini API is not configured. Please set GEMINI_API_KEY in your environment.",
         )
 
     active_guidance = learning_history_store.get_active_guidance()
@@ -321,21 +439,40 @@ def chat(request: ChatRequest):
             rag_chunks=rag_chunks,
             guidance_rules=active_guidance,
         )
+    except GeminiConfigError as ce:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=sanitize_error_message(ce),
+        )
+    except GeminiRateLimitError:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Model rate limit exceeded. Please retry shortly.",
+        )
+    except GeminiTimeoutError:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Model request timed out. Please retry.",
+        )
     except ValueError as ve:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(ve)
+            detail=sanitize_error_message(ve),
         )
-    except Exception as e:
-        logger.error(f"Agent execution failed: {e}")
+    except (GeminiAPIError, Exception) as e:
+        logger.error(f"Agent execution failed: {sanitize_error_message(e)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to generate response from model."
+            detail="Failed to generate response from model.",
         )
 
-    # 5. Update session history & persist interaction metadata
+    # 5. Persist assistant turn & interaction metadata
     if request.message:
-        sessions[request.session_id].append({"role": "assistant", "content": response_text})
+        session_store.append_messages(
+            request.user_id,
+            request.session_id,
+            [{"role": "assistant", "content": response_text}],
+        )
 
     latency_ms = int((time.perf_counter() - start_time) * 1000)
     interaction_id = str(uuid.uuid4())
@@ -365,51 +502,68 @@ def chat(request: ChatRequest):
 
 # ─── Document Ingestion Endpoint ──────────────────────────────────────────────
 
-@app.post("/ingest", response_model=IngestResponse)
+@app.post("/ingest", response_model=IngestResponse, dependencies=[Depends(verify_api_auth)])
 def ingest_document(request: IngestRequest):
-    """Ingest a document into the RAG vector store."""
-    if not os.path.exists(request.file_path):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"File not found: {request.file_path}"
-        )
+    """Safely validate and ingest a document into the SQLite RAG vector store."""
+    try:
+        validate_ingest_path(request.file_path)
+    except FileNotFoundError as fnf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(fnf))
+    except PermissionError as pe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
     success = rag.ingest_document(request.file_path)
     if success:
-        return IngestResponse(
-            success=True,
-            message="Document ingested successfully."
-        )
+        return IngestResponse(success=True, message="Document ingested successfully.")
 
     return IngestResponse(
         success=False,
-        message="Failed to ingest document. Verify file content and model configuration."
+        message="Failed to ingest document. Verify file content and model configuration.",
     )
 
 
 # ─── Memory Endpoints ─────────────────────────────────────────────────────────
 
 @app.get("/memories/{user_id}")
-def get_memories(user_id: str):
-    """Returns all stored memories for a given user."""
-    clean_uid = user_id.strip()
-    if not clean_uid:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="User ID cannot be blank."
-        )
+def get_memories(
+    user_id: str,
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    """Returns stored memories for a given user with optional pagination."""
+    try:
+        clean_uid = _validate_identifier(user_id, "user_id")
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
-    memories = load_memories(clean_uid)
+    all_memories = load_memories(clean_uid)
+    paginated = all_memories[offset : offset + limit] if limit is not None else all_memories[offset:]
     return {
         "user_id": clean_uid,
-        "count": len(memories),
-        "memories": memories
+        "count": len(all_memories),
+        "memories": paginated,
     }
+
+
+@app.delete("/memories/{user_id}/{memory_id}", dependencies=[Depends(verify_api_auth)])
+def remove_memory(user_id: str, memory_id: int):
+    """Delete a specific memory item belonging to user_id."""
+    try:
+        clean_uid = _validate_identifier(user_id, "user_id")
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    deleted = delete_memory(clean_uid, memory_id=memory_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
+    return {"success": True, "user_id": clean_uid, "deleted_id": memory_id}
 
 
 # ─── Feedback & Self-Learning Endpoints ───────────────────────────────────────
 
-@app.post("/feedback", response_model=FeedbackResponse)
+@app.post("/feedback", response_model=FeedbackResponse, dependencies=[Depends(verify_api_auth)])
 def submit_feedback(request: FeedbackRequest):
     """
     Submits explicit user feedback (positive, negative, or neutral) on an interaction.
@@ -425,7 +579,7 @@ def submit_feedback(request: FeedbackRequest):
     if not query or not response:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Feedback must include a query and response, or reference a valid interaction_id."
+            detail="Feedback must include a query and response, or reference a valid interaction_id.",
         )
 
     try:
@@ -445,61 +599,65 @@ def submit_feedback(request: FeedbackRequest):
             success=True,
             feedback_id=entry["feedback_id"],
             interaction_id=entry["interaction_id"],
-            message=f"Feedback recorded successfully with rating '{entry['rating']}'."
+            message=f"Feedback recorded successfully with rating '{entry['rating']}'.",
         )
     except DuplicateFeedbackError as dfe:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(dfe)
-        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(dfe))
     except ValueError as ve:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(ve)
-        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
 
 @app.get("/feedback")
-def list_feedback(limit: int = 50):
-    """List recent feedback entries and aggregate counts."""
-    feedbacks = feedback_store.load_feedback()
+def list_feedback(
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    """List recorded feedback entries with pagination and aggregate statistics."""
     stats = feedback_store.get_feedback_stats()
+    all_feedbacks = feedback_store.load_feedback()
+    sliced = all_feedbacks[offset : offset + limit]
     return {
-        "total": len(feedbacks),
+        "total": stats["total_feedback"],
         "stats": stats,
-        "feedback": feedbacks[-limit:]
+        "feedback": sliced,
     }
 
 
-@app.post("/learning/optimize", response_model=OptimizationTriggerResponse)
+@app.post("/learning/optimize", response_model=OptimizationTriggerResponse, dependencies=[Depends(verify_api_auth)])
 def trigger_learning_optimization(request: OptimizationTriggerRequest = OptimizationTriggerRequest()):
     """
-    Triggers the feedback-driven self-learning optimization pipeline:
-    1. Analyzes negative feedback.
+    Triggers the controlled feedback-driven self-learning optimization pipeline:
+    1. Clusters negative feedback and identifies recurring weaknesses.
     2. Generates candidate behavioral guidance.
-    3. Validates candidate against independent evaluation scenarios (baseline vs candidate).
-    4. Accepts only if regression-free and measurably validated; records full audit log.
+    3. Executes before-vs-after response evaluation across independent scenarios.
+    4. Accepts, rejects, or marks inconclusive and persists full audit trail.
     """
-    proposal = optimizer.generate_proposal_from_feedback(limit=request.limit or 10)
+    proposal = optimizer.generate_proposal_from_feedback(
+        limit=request.limit or 10,
+        use_live_llm=request.use_live_llm,
+    )
     if not proposal:
         return OptimizationTriggerResponse(
             success=False,
             proposal=None,
-            message="No negative feedback available or no proposal could be generated."
+            message="No negative feedback available or no proposal could be generated.",
         )
 
     status_str = proposal.get("status", "unknown")
     return OptimizationTriggerResponse(
         success=True,
         proposal=proposal,
-        message=f"Improvement proposal generated and {status_str} via benchmark validation."
+        message=f"Improvement proposal generated and marked '{status_str}' via before-vs-after validation.",
     )
 
 
 @app.get("/learning/history")
-def get_learning_history():
+def get_learning_history(
+    limit: Optional[int] = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
     """
-    Returns comprehensive learning statistics, active validated guidelines,
+    Returns learning effectiveness metrics, active validated guidelines,
     rejected rules, and the full proposal validation audit log.
     """
     fb_stats = feedback_store.get_feedback_stats()
@@ -510,7 +668,7 @@ def get_learning_history():
     )
     guidance = learning_history_store.get_active_guidance()
     rejected_rules = learning_history_store.get_rejected_rules()
-    proposals = learning_history_store.get_proposals()
+    proposals = learning_history_store.get_proposals(limit=limit, offset=offset)
 
     return {
         "statistics": stats,
