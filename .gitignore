@@ -1,5 +1,12 @@
 .venv/
+venv/
 .env
 __pycache__/
 *.pyc
 data/
+.pytest_cache/
+*.tmp
+*.log
+node_modules/
+dist/
+.DS_Store

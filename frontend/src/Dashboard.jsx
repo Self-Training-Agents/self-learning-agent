@@ -5,35 +5,17 @@ function Dashboard({ onNavigate }) {
   const [backendStatus, setBackendStatus] = useState("checking");
   const [backendDetails, setBackendDetails] = useState(null);
   const [memories, setMemories] = useState([]);
+  const [learningData, setLearningData] = useState(null);
+  const [learningError, setLearningError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [interactionCount, setInteractionCount] = useState(() => {
-    try {
-      const raw = localStorage.getItem("agent_completed_interactions");
-      const count = parseInt(raw, 10);
-      return isNaN(count) ? 0 : count;
-    } catch {
-      return 0;
-    }
-  });
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
   // ─── Data Fetching with Cancellation Cleanup ──────────────────────────────
   useEffect(() => {
     let ignore = false;
 
-    // Query backend health and memory store in parallel
     async function fetchDashboardData() {
-      // Sync interaction count asynchronously
-      let storedCount;
-      try {
-        const raw = localStorage.getItem("agent_completed_interactions");
-        const parsed = parseInt(raw, 10);
-        storedCount = isNaN(parsed) ? 0 : parsed;
-      } catch {
-        storedCount = 0;
-      }
-
       let isOnline;
       let detailMsg;
 
@@ -48,34 +30,52 @@ function Dashboard({ onNavigate }) {
         }
       } catch {
         isOnline = false;
-        detailMsg = "Cannot connect to backend server at http://127.0.0.1:8000. Ensure 'py run.py' is running.";
+        detailMsg = "Cannot connect to backend server at http://127.0.0.1:8000. Ensure 'python run.py' is running.";
       }
 
       let loadedMemories = [];
       let memErr = null;
+      let loadedLearning = null;
+      let learnErr = null;
 
       if (isOnline) {
-        try {
-          const userParam = encodeURIComponent("demo_user");
-          const memRes = await fetch(`http://127.0.0.1:8000/memories/${userParam}`);
-          if (memRes.ok) {
-            const data = await memRes.json();
+        const userParam = encodeURIComponent("demo_user");
+        const [memResult, learnResult] = await Promise.allSettled([
+          fetch(`http://127.0.0.1:8000/memories/${userParam}`),
+          fetch("http://127.0.0.1:8000/learning/history"),
+        ]);
+
+        if (memResult.status === "fulfilled" && memResult.value.ok) {
+          try {
+            const data = await memResult.value.json();
             loadedMemories = Array.isArray(data.memories) ? data.memories : [];
-          } else {
-            memErr = `Memory API returned HTTP status ${memRes.status}.`;
+          } catch {
+            memErr = "Failed to parse memories response.";
           }
-        } catch {
-          memErr = "Failed to query memories endpoint.";
+        } else {
+          memErr = "Failed to load memories from backend.";
+        }
+
+        if (learnResult.status === "fulfilled" && learnResult.value.ok) {
+          try {
+            loadedLearning = await learnResult.value.json();
+          } catch {
+            learnErr = "Failed to parse learning history response.";
+          }
+        } else {
+          learnErr = "Failed to load self-learning metrics from backend.";
         }
       } else {
         memErr = "Backend server is currently offline.";
+        learnErr = "Backend server is currently offline.";
       }
 
       if (!ignore) {
-        setInteractionCount(storedCount);
         setBackendStatus(isOnline ? "online" : "offline");
         setBackendDetails(detailMsg);
         setMemories(loadedMemories);
+        setLearningData(loadedLearning);
+        setLearningError(learnErr);
         setError(memErr);
         setLoading(false);
       }
@@ -120,6 +120,19 @@ function Dashboard({ onNavigate }) {
       minute: "2-digit",
     });
   };
+
+  // Derive learning metrics from live backend /learning/history response
+  const learningStats = learningData?.statistics || {};
+  const activeGuidelines = Array.isArray(learningData?.active_guidance)
+    ? learningData.active_guidance
+    : [];
+  const totalInteractions = learningStats.total_interactions ?? 0;
+  const positiveFeedback = learningStats.positive_feedback ?? 0;
+  const negativeFeedback = learningStats.negative_feedback ?? 0;
+  const totalProposals = learningStats.total_proposals ?? 0;
+  const acceptedImprovements = learningStats.accepted_proposals ?? 0;
+  const rejectedImprovements = learningStats.rejected_proposals ?? 0;
+  const activeGuidelinesCount = learningStats.active_rules_count ?? activeGuidelines.length;
 
   // Derive memory refinements strictly when updated_at is later than created_at
   const totalRefinements = memories.filter((m) => {
@@ -264,77 +277,134 @@ function Dashboard({ onNavigate }) {
 
       {/* ─── Dynamic Statistics Grid ───────────────────────────────────────── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
-        {/* 1. Chat Interactions */}
+        {/* 1. Total Interactions */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="text-slate-400 text-sm font-medium">Chat Interactions</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400 font-mono whitespace-nowrap shrink-0">
-                Local
+              <span className="text-slate-400 text-sm font-medium">Total Interactions</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/30 text-teal-300 font-mono whitespace-nowrap shrink-0">
+                Live API
               </span>
             </div>
             <h3 className="text-3xl font-bold mt-2 text-white">
-              {interactionCount}
+              {loading ? "..." : backendStatus === "offline" ? "—" : totalInteractions}
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Completed turns in this browser
+            Persisted backend conversations
           </p>
         </div>
 
-        {/* 2. Benchmark Scenarios */}
+        {/* 2. User Feedback */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="text-slate-400 text-sm font-medium">Benchmark Scenarios</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono whitespace-nowrap shrink-0">
-                Offline
-              </span>
-            </div>
-            <h3 className="text-3xl font-bold mt-2 text-teal-400">
-              {benchmarkScenariosCount}
-            </h3>
-          </div>
-          <p className="text-xs text-slate-500 mt-2">
-            Contextual: {contextualAccuracy}% | Base: {baselineAccuracy}%
-          </p>
-        </div>
-
-        {/* 3. Knowledge Acquired */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="text-slate-400 text-sm font-medium">Knowledge Acquired</span>
+              <span className="text-slate-400 text-sm font-medium">User Feedback</span>
               <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono whitespace-nowrap shrink-0">
-                Live Store
+                Ratings
               </span>
             </div>
-            <h3 className="text-3xl font-bold mt-2 text-emerald-400">
-              {loading ? "..." : memories.length}
-            </h3>
+            <div className="flex items-baseline gap-3 mt-2">
+              <span className="text-2xl font-bold text-emerald-400">
+                {loading ? "..." : backendStatus === "offline" ? "—" : `+${positiveFeedback}`}
+              </span>
+              <span className="text-slate-600">/</span>
+              <span className="text-2xl font-bold text-rose-400">
+                {loading ? "..." : backendStatus === "offline" ? "—" : `-${negativeFeedback}`}
+              </span>
+            </div>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Memories stored for demo_user
+            Positive vs. negative feedback
           </p>
         </div>
 
-        {/* 4. Memory Refinements */}
+        {/* 3. Improvement Proposals */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="text-slate-400 text-sm font-medium">Memory Refinements</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300 font-mono whitespace-nowrap shrink-0">
-                Evolution
+              <span className="text-slate-400 text-sm font-medium">Improvement Proposals</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-mono whitespace-nowrap shrink-0">
+                Self-Learning
               </span>
             </div>
             <h3 className="text-3xl font-bold mt-2 text-indigo-400">
-              {loading ? "..." : totalRefinements}
+              {loading ? "..." : backendStatus === "offline" ? "—" : totalProposals}
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Updated after initial creation
+            Accepted: {acceptedImprovements} | Rejected: {rejectedImprovements}
           </p>
         </div>
+
+        {/* 4. Active Learned Guidelines */}
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <span className="text-slate-400 text-sm font-medium">Active Guidelines</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/15 border border-purple-500/30 text-purple-300 font-mono whitespace-nowrap shrink-0">
+                Validated
+              </span>
+            </div>
+            <h3 className="text-3xl font-bold mt-2 text-teal-400">
+              {loading ? "..." : backendStatus === "offline" ? "—" : activeGuidelinesCount}
+            </h3>
+          </div>
+          <p className="text-xs text-slate-500 mt-2">
+            Memories: {memories.length} | Refined: {totalRefinements}
+          </p>
+        </div>
+      </div>
+
+      {/* ─── Active Learned Behavioral Guidelines ───────────────────────────── */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-100">
+              Active Learned Behavioral Guidelines
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Validated rules derived from user feedback and applied to future responses (offline benchmark: {benchmarkScenariosCount} scenarios, {contextualAccuracy}% contextual vs {baselineAccuracy}% baseline).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate?.("learning")}
+            className="text-xs font-semibold text-teal-400 hover:text-teal-300 self-start sm:self-auto shrink-0"
+          >
+            Inspect Learning History &rarr;
+          </button>
+        </div>
+
+        {loading ? (
+          <div className="space-y-2 animate-pulse">
+            <div className="h-10 bg-slate-800/60 rounded-lg"></div>
+            <div className="h-10 bg-slate-800/60 rounded-lg"></div>
+          </div>
+        ) : learningError ? (
+          <div className="rounded-lg bg-slate-800/40 border border-slate-700/60 p-4 text-xs text-slate-400">
+            <p className="font-medium text-slate-300">{learningError}</p>
+          </div>
+        ) : activeGuidelines.length === 0 ? (
+          <div className="rounded-lg bg-slate-800/30 border border-dashed border-slate-700/60 p-5 text-center text-xs text-slate-400">
+            <p className="font-semibold text-slate-300">No active behavioral guidelines yet.</p>
+            <p className="mt-1 text-slate-500">
+              Submit feedback in Chat and run optimization in Learning History or Evaluation to validate and activate improvements.
+            </p>
+          </div>
+        ) : (
+          <ul className="space-y-2">
+            {activeGuidelines.map((rule, idx) => (
+              <li
+                key={idx}
+                className="rounded-lg bg-slate-800/60 border border-emerald-500/25 px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 flex items-start gap-2.5"
+              >
+                <span className="mt-1 h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+                <span>{rule}</span>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
 
       {/* ─── Quick Actions ─────────────────────────────────────────────────── */}

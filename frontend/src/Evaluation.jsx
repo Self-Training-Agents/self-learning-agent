@@ -48,13 +48,18 @@ function Evaluation() {
     });
   };
 
-  // ─── Live Diagnostics State ──────────────────────────────────────────────
+  // ─── Live Diagnostics & Learning Validation State ────────────────────────
   const [diagnostics, setDiagnostics] = useState({
     backend: "checking",
     memoryApi: "checking",
     memoryCount: null,
     error: null,
   });
+  const [learningEval, setLearningEval] = useState(null);
+  const [learningEvalLoading, setLearningEvalLoading] = useState(true);
+  const [learningEvalError, setLearningEvalError] = useState(null);
+  const [optimizing, setOptimizing] = useState(false);
+  const [optimizeStatusMsg, setOptimizeStatusMsg] = useState(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [diagTrigger, setDiagTrigger] = useState(0);
 
@@ -66,6 +71,8 @@ function Evaluation() {
       let memoryOk = false;
       let memoryCount = null;
       let errMessage = null;
+      let learningData = null;
+      let learnErr = null;
 
       try {
         const healthRes = await fetch("http://127.0.0.1:8000/health");
@@ -77,28 +84,36 @@ function Evaluation() {
       }
 
       if (backendOnline) {
-        try {
-          const userParam = encodeURIComponent("demo_user");
-          const memRes = await fetch(
-            `http://127.0.0.1:8000/memories/${userParam}`
-          );
-          if (memRes.ok) {
-            memoryOk = true;
-            const memData = await memRes.json();
-            memoryCount = Array.isArray(memData.memories)
-              ? memData.memories.length
-              : memData.count || 0;
-          } else {
-            memoryOk = false;
-            errMessage = `Memory API returned status HTTP ${memRes.status}`;
-          }
-        } catch {
+        const userParam = encodeURIComponent("demo_user");
+        const [memResult, learnResult] = await Promise.allSettled([
+          fetch(`http://127.0.0.1:8000/memories/${userParam}`),
+          fetch("http://127.0.0.1:8000/learning/history"),
+        ]);
+
+        if (memResult.status === "fulfilled" && memResult.value.ok) {
+          memoryOk = true;
+          const memData = await memResult.value.json();
+          memoryCount = Array.isArray(memData.memories)
+            ? memData.memories.length
+            : memData.count || 0;
+        } else {
           memoryOk = false;
           errMessage = "Failed to query memories endpoint.";
+        }
+
+        if (learnResult.status === "fulfilled" && learnResult.value.ok) {
+          try {
+            learningData = await learnResult.value.json();
+          } catch {
+            learnErr = "Failed to parse learning validation data.";
+          }
+        } else {
+          learnErr = "Failed to load learning validation history.";
         }
       } else {
         errMessage =
           "Cannot connect to backend at http://127.0.0.1:8000. Server is currently offline.";
+        learnErr = "Learning validation unavailable while backend is offline.";
       }
 
       if (!ignore) {
@@ -108,6 +123,9 @@ function Evaluation() {
           memoryCount,
           error: errMessage,
         });
+        setLearningEval(learningData);
+        setLearningEvalError(learnErr);
+        setLearningEvalLoading(false);
         setLoadingDiag(false);
       }
     }
@@ -121,7 +139,31 @@ function Evaluation() {
 
   const handleRefreshDiag = () => {
     setLoadingDiag(true);
+    setLearningEvalLoading(true);
     setDiagTrigger((t) => t + 1);
+  };
+
+  const handleTriggerOptimization = async () => {
+    setOptimizing(true);
+    setOptimizeStatusMsg(null);
+    setLearningEvalError(null);
+    try {
+      const res = await fetch("http://127.0.0.1:8000/learning/optimize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: 10 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.detail || `Optimization failed (${res.status})`);
+      }
+      setOptimizeStatusMsg(data.message || "Optimization cycle complete.");
+      setDiagTrigger((t) => t + 1);
+    } catch (err) {
+      setLearningEvalError(err.message || "Failed to execute learning optimization.");
+    } finally {
+      setOptimizing(false);
+    }
   };
 
   // ─── Filter & Search Logic ────────────────────────────────────────────────
@@ -551,7 +593,165 @@ function Evaluation() {
         )}
       </section>
 
-      {/* ─── 3. Live Backend Diagnostics ──────────────────────────────────── */}
+      {/* ─── 3. Feedback-Driven Learning Evaluation (Live API) ───────────── */}
+      <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-xl font-semibold">
+                Feedback-Driven Learning Validation
+              </h2>
+              <span className="text-xs px-2.5 py-0.5 rounded-full font-medium bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                Live Learning API
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mt-1">
+              Baseline vs. candidate rule validation, regression detection, and acceptance history from recorded user feedback.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleTriggerOptimization}
+            disabled={optimizing || learningEvalLoading}
+            className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors self-start sm:self-auto shrink-0"
+          >
+            {optimizing ? "Validating..." : "Run Optimization & Validation"}
+          </button>
+        </div>
+
+        {optimizeStatusMsg && (
+          <div className="rounded-lg bg-teal-950/30 border border-teal-500/30 px-3.5 py-2.5 text-xs text-teal-200">
+            {optimizeStatusMsg}
+          </div>
+        )}
+
+        {learningEvalError ? (
+          <div className="rounded-lg bg-slate-800/40 border border-slate-700/60 p-4 text-xs text-slate-400">
+            <p className="font-medium text-slate-300">{learningEvalError}</p>
+          </div>
+        ) : learningEvalLoading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 animate-pulse">
+            {[1, 2, 3, 4].map((n) => (
+              <div key={n} className="h-24 rounded-lg bg-slate-800/60" />
+            ))}
+          </div>
+        ) : (() => {
+          const stats = learningEval?.statistics || {};
+          const proposals = Array.isArray(learningEval?.proposals)
+            ? [...learningEval.proposals].reverse()
+            : [];
+          const latestProposal = proposals[0] || null;
+          const latestVal = latestProposal?.validation_results || {};
+          const totalRegressions = proposals.reduce(
+            (sum, p) => sum + ((p.validation_results?.regressions || []).length),
+            0
+          );
+
+          return (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
+                  <p className="text-xs text-slate-400 font-medium">Latest Baseline Score</p>
+                  <p className="text-2xl font-bold mt-1.5 text-slate-100">
+                    {latestProposal ? `${latestVal.baseline_score ?? "—"}%` : "—"}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-1">Without candidate rule</p>
+                </div>
+
+                <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
+                  <p className="text-xs text-slate-400 font-medium">Latest Candidate Score</p>
+                  <p className="text-2xl font-bold mt-1.5 text-teal-400">
+                    {latestProposal ? `${latestVal.candidate_score ?? "—"}%` : "—"}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    {latestProposal && typeof latestVal.improvement === "number"
+                      ? `Delta: ${latestVal.improvement >= 0 ? "+" : ""}${latestVal.improvement} pp`
+                      : "With candidate rule applied"}
+                  </p>
+                </div>
+
+                <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
+                  <p className="text-xs text-slate-400 font-medium">Accepted / Rejected</p>
+                  <p className="text-2xl font-bold mt-1.5 text-white">
+                    <span className="text-emerald-400">{stats.accepted_proposals ?? 0}</span>
+                    <span className="text-slate-600 mx-1.5">/</span>
+                    <span className="text-rose-400">{stats.rejected_proposals ?? 0}</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    {stats.total_proposals ?? 0} total proposal(s)
+                  </p>
+                </div>
+
+                <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
+                  <p className="text-xs text-slate-400 font-medium">Regressions Caught</p>
+                  <p className="text-2xl font-bold mt-1.5 text-amber-400">
+                    {totalRegressions}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Blocked from harming unrelated tasks
+                  </p>
+                </div>
+              </div>
+
+              {proposals.length === 0 ? (
+                <div className="rounded-lg bg-slate-800/30 border border-dashed border-slate-700 p-6 text-center text-xs text-slate-400">
+                  <p className="font-semibold text-slate-300">No learning validation runs recorded yet.</p>
+                  <p className="mt-1 text-slate-500">
+                    Submit negative feedback on a chat response and click &quot;Run Optimization &amp; Validation&quot; to evaluate a candidate rule.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <h3 className="text-sm font-semibold text-slate-200">Validation History</h3>
+                  {proposals.map((p) => {
+                    const val = p.validation_results || {};
+                    const accepted = p.status === "accepted";
+                    const regs = val.regressions || [];
+                    return (
+                      <div
+                        key={p.proposal_id}
+                        className="rounded-lg bg-slate-800/60 border border-slate-700/60 p-3.5 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-semibold border capitalize ${
+                                accepted
+                                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                  : "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                              }`}
+                            >
+                              {p.status}
+                            </span>
+                            <span className="font-medium text-slate-100">{p.proposed_rule}</span>
+                          </div>
+                          <span className="text-slate-400 font-mono">
+                            Base {val.baseline_score ?? "—"}% &rarr; Cand {val.candidate_score ?? "—"}% (
+                            {val.passed_cases ?? 0}/{val.total_cases ?? 0} passed)
+                          </span>
+                        </div>
+                        {regs.length > 0 && (
+                          <p className="text-amber-300">
+                            Regressions detected on: {regs.join(", ")}
+                          </p>
+                        )}
+                        {p.rejection_reason && (
+                          <p className="text-rose-300">
+                            Rejection reason: {p.rejection_reason}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+      </section>
+
+      {/* ─── 4. Live Backend Diagnostics ──────────────────────────────────── */}
       <section className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -657,41 +857,31 @@ function Evaluation() {
         )}
       </section>
 
-      {/* ─── 4. Evaluation Architecture Information ───────────────────────── */}
+      {/* ─── 5. Evaluation Architecture Information ───────────────────────── */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 sm:p-6 text-xs text-slate-400 space-y-2">
         <h3 className="text-sm font-semibold text-slate-300">
-          Evaluation Architecture &amp; Telemetry Notice
+          Evaluation Architecture Notice
         </h3>
         <ul className="list-disc list-inside space-y-1 leading-relaxed">
           <li>
-            <strong className="text-slate-300">Offline Benchmarking:</strong>{" "}
+            <strong className="text-slate-300">Offline Retrieval Benchmarking:</strong>{" "}
             Scenario benchmark suites run offline via{" "}
             <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded break-all">
               backend/evaluation/baseline_vs_contextual.py
             </code>{" "}
-            to measure semantic retrieval improvements against keyword
-            baselines.
+            to measure contextual retrieval precision against keyword baselines.
           </li>
           <li>
-            <strong className="text-slate-300">Telemetry &amp; Tracing:</strong>{" "}
-            In-flight chat telemetry is dispatched to an external PRISM Cloud
-            service (
+            <strong className="text-slate-300">Candidate Rule Validation:</strong>{" "}
+            Feedback-derived improvement proposals are evaluated locally via{" "}
             <code className="text-slate-200 bg-slate-800 px-1 py-0.5 rounded break-all">
-              prism.blockconvey.com
-            </code>
-            ) when configured in backend environment variables.
+              POST /learning/optimize
+            </code>{" "}
+            comparing baseline vs. candidate performance across independent validation cases with regression and data-leakage protection.
           </li>
           <li>
-            <strong className="text-slate-300">Live Browser Runs:</strong>{" "}
-            Triggering interactive benchmark runs from the browser is currently
-            not supported because no test-runner endpoint is exposed on the
-            FastAPI backend.
-          </li>
-          <li>
-            <strong className="text-slate-300">Quality Scoring:</strong>{" "}
-            Automated qualitative response-scoring APIs are not yet integrated;
-            live diagnostics reflect API connectivity rather than model
-            intelligence.
+            <strong className="text-slate-300">Inference-Time Adaptation:</strong>{" "}
+            Accepted behavioral guidelines improve prompt instructions at inference time; underlying Gemini model weights are never modified.
           </li>
         </ul>
       </section>

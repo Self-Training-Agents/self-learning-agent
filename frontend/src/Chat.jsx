@@ -507,7 +507,17 @@ function Chat() {
         {
           role: "assistant",
           content: data.response,
+          interactionId: data.interaction_id || null,
+          userQuery: userMessage,
+          memoriesUsed: Array.isArray(data.memories_used) ? data.memories_used : [],
+          ragChunksUsed: Array.isArray(data.rag_chunks_used) ? data.rag_chunks_used : [],
+          appliedGuidance: Array.isArray(data.applied_guidance) ? data.applied_guidance : [],
           feedback: null,
+          pendingFeedback: null,
+          feedbackComment: "",
+          feedbackSubmitted: false,
+          feedbackLoading: false,
+          feedbackError: null,
           createdAt: assistantTimestamp,
         },
       ]);
@@ -525,16 +535,131 @@ function Chat() {
   };
 
   const handleFeedback = (index, type) => {
+    const rating = type === "up" ? "positive" : "negative";
     setMessages((prev) =>
       prev.map((msg, i) => {
-        if (i !== index) return msg;
-        // Toggle selection off if already selected, otherwise set to type
+        if (i !== index || msg.feedbackSubmitted || msg.feedbackLoading) return msg;
+        const nextPending = msg.pendingFeedback === rating ? null : rating;
         return {
           ...msg,
-          feedback: msg.feedback === type ? null : type,
+          pendingFeedback: nextPending,
+          feedbackError: null,
         };
       })
     );
+  };
+
+  const handleFeedbackCommentChange = (index, comment) => {
+    setMessages((prev) =>
+      prev.map((msg, i) => (i === index ? { ...msg, feedbackComment: comment } : msg))
+    );
+  };
+
+  const handleCancelFeedback = (index) => {
+    setMessages((prev) =>
+      prev.map((msg, i) =>
+        i === index ? { ...msg, pendingFeedback: null, feedbackError: null } : msg
+      )
+    );
+  };
+
+  const handleSubmitFeedback = async (index) => {
+    const targetMsg = messages[index];
+    if (
+      !targetMsg ||
+      !targetMsg.pendingFeedback ||
+      targetMsg.feedbackSubmitted ||
+      targetMsg.feedbackLoading
+    ) {
+      return;
+    }
+
+    const rating = targetMsg.pendingFeedback;
+    const comment = (targetMsg.feedbackComment || "").trim();
+
+    setMessages((prev) =>
+      prev.map((msg, i) =>
+        i === index ? { ...msg, feedbackLoading: true, feedbackError: null } : msg
+      )
+    );
+
+    try {
+      const res = await fetch("http://127.0.0.1:8000/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          interaction_id: targetMsg.interactionId || undefined,
+          query: targetMsg.userQuery || "Chat query",
+          response: targetMsg.content,
+          rating,
+          comment: comment || undefined,
+          user_id: "demo_user",
+          session_id: sessionId,
+        }),
+      });
+
+      if (!res.ok) {
+        let errorDetail = `Backend returned status ${res.status}`;
+        try {
+          const errData = await res.json();
+          if (errData?.detail) {
+            errorDetail =
+              typeof errData.detail === "string"
+                ? errData.detail
+                : JSON.stringify(errData.detail);
+          }
+        } catch {
+          // Ignore JSON parse error
+        }
+        if (res.status === 409) {
+          setMessages((prev) =>
+            prev.map((msg, i) =>
+              i === index
+                ? {
+                    ...msg,
+                    feedbackLoading: false,
+                    feedbackSubmitted: true,
+                    pendingFeedback: null,
+                    feedback: rating === "positive" ? "up" : "down",
+                  }
+                : msg
+            )
+          );
+          showToast("Feedback already recorded for this response", "info");
+          return;
+        }
+        throw new Error(errorDetail);
+      }
+
+      setMessages((prev) =>
+        prev.map((msg, i) =>
+          i === index
+            ? {
+                ...msg,
+                feedbackLoading: false,
+                feedbackSubmitted: true,
+                pendingFeedback: null,
+                feedback: rating === "positive" ? "up" : "down",
+                feedbackError: null,
+              }
+            : msg
+        )
+      );
+      showToast("Feedback recorded! Thank you for helping the agent improve.", "success");
+    } catch (err) {
+      let errorMsg = err.message || "Failed to submit feedback.";
+      if (err.message && err.message.toLowerCase().includes("failed to fetch")) {
+        errorMsg = "Cannot connect to backend to record feedback.";
+      }
+      setMessages((prev) =>
+        prev.map((msg, i) =>
+          i === index ? { ...msg, feedbackLoading: false, feedbackError: errorMsg } : msg
+        )
+      );
+      showToast(errorMsg, "error");
+    }
   };
 
   return (
@@ -719,23 +844,16 @@ function Chat() {
                     </div>
 
                     <div className="flex items-center gap-2 ml-auto">
-                      <span className="sm:hidden">Helpful?</span>
-                      <span className="hidden sm:inline">Was this response helpful?</span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleFeedback(index, "up")}
-                          title="Helpful"
-                          aria-label="Mark response as helpful"
-                          aria-pressed={msg.feedback === "up"}
-                          className={`p-1.5 rounded-md flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
+                      {msg.feedbackSubmitted ? (
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${
                             msg.feedback === "up"
-                              ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40"
-                              : "text-slate-400 hover:text-slate-200 hover:bg-slate-700/50"
+                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                              : "bg-rose-500/15 text-rose-300 border-rose-500/30"
                           }`}
                         >
                           <svg
-                            className="w-4 h-4"
+                            className="w-3.5 h-3.5"
                             fill="none"
                             viewBox="0 0 24 24"
                             stroke="currentColor"
@@ -745,40 +863,140 @@ function Chat() {
                               strokeLinecap="round"
                               strokeLinejoin="round"
                               strokeWidth="2"
-                              d="M14 10h4.764a2 2 0 011.789 2.894l-3.5 7A2 2 0 0115.263 21h-4.017c-.163 0-.326-.02-.485-.06L7 20m7-10V5a2 2 0 00-2-2h-.095c-.5 0-.905.405-.905.905 0 .714-.211 1.412-.608 2.006L7 11v9m7-10h-2M7 20H5a2 2 0 01-2-2v-6a2 2 0 012-2h2.5"
+                              d="M5 13l4 4L19 7"
                             />
                           </svg>
-                        </button>
+                          <span>
+                            {msg.feedback === "up"
+                              ? "Helpful feedback saved"
+                              : "Improvement feedback saved"}
+                          </span>
+                        </span>
+                      ) : (
+                        <>
+                          <span className="sm:hidden">Helpful?</span>
+                          <span className="hidden sm:inline">Was this response helpful?</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleFeedback(index, "up")}
+                              disabled={msg.feedbackLoading}
+                              title="Helpful"
+                              aria-label="Mark response as helpful"
+                              aria-pressed={msg.pendingFeedback === "positive"}
+                              className={`p-1.5 rounded-md flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 disabled:opacity-50 ${
+                                msg.pendingFeedback === "positive"
+                                  ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40"
+                                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-700/50"
+                              }`}
+                            >
+                              <svg
+                                className="w-4 h-4"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                aria-hidden="true"
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  strokeWidth="2"
+                                  d="M14 10h4.764a2 2 0 011.789 2.894l-3.5 7A2 2 0 0115.263 21h-4.017c-.163 0-.326-.02-.485-.06L7 20m7-10V5a2 2 0 00-2-2h-.095c-.5 0-.905.405-.905.905 0 .714-.211 1.412-.608 2.006L7 11v9m7-10h-2M7 20H5a2 2 0 01-2-2v-6a2 2 0 012-2h2.5"
+                                />
+                              </svg>
+                            </button>
 
+                            <button
+                              type="button"
+                              onClick={() => handleFeedback(index, "down")}
+                              disabled={msg.feedbackLoading}
+                              title="Not helpful"
+                              aria-label="Mark response as not helpful"
+                              aria-pressed={msg.pendingFeedback === "negative"}
+                              className={`p-1.5 rounded-md flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 disabled:opacity-50 ${
+                                msg.pendingFeedback === "negative"
+                                  ? "bg-rose-500/20 text-rose-400 border border-rose-500/40"
+                                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-700/50"
+                              }`}
+                            >
+                              <svg
+                                className="w-4 h-4"
+                                fill="none"
+                                viewBox="0 0 24 24"
+                                stroke="currentColor"
+                                aria-hidden="true"
+                              >
+                                <path
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  strokeWidth="2"
+                                  d="M10 14H5.236a2 2 0 01-1.789-2.894l3.5-7A2 2 0 018.736 3h4.018c.163 0 .326.02.485.06L17 4m-7 10v5a2 2 0 002 2h.096c.5 0 .905-.405.905-.904 0-.715.211-1.413.608-2.008L17 13V4m-7 10h2m5-10h2a2 2 0 012 2v6a2 2 0 01-2 2h-2.5"
+                                />
+                              </svg>
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Inline Feedback Comment & Submit Panel */}
+                {msg.role === "assistant" && msg.pendingFeedback && !msg.feedbackSubmitted && (
+                  <div className="mt-2.5 p-3 rounded-lg bg-slate-900/70 border border-slate-700/70 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        className={`font-medium ${
+                          msg.pendingFeedback === "positive"
+                            ? "text-emerald-300"
+                            : "text-rose-300"
+                        }`}
+                      >
+                        {msg.pendingFeedback === "positive"
+                          ? "Positive feedback selected"
+                          : "Negative feedback selected — describe what went wrong (optional)"}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={msg.feedbackComment || ""}
+                        disabled={msg.feedbackLoading}
+                        onChange={(e) => handleFeedbackCommentChange(index, e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleSubmitFeedback(index);
+                          }
+                        }}
+                        placeholder="Optional comment (e.g., preferred language, missing detail)..."
+                        aria-label="Optional feedback comment"
+                        className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-teal-500"
+                      />
+                      <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleFeedback(index, "down")}
-                          title="Not helpful"
-                          aria-label="Mark response as not helpful"
-                          aria-pressed={msg.feedback === "down"}
-                          className={`p-1.5 rounded-md flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
-                            msg.feedback === "down"
-                              ? "bg-rose-500/20 text-rose-400 border border-rose-500/40"
-                              : "text-slate-400 hover:text-slate-200 hover:bg-slate-700/50"
-                          }`}
+                          onClick={() => handleSubmitFeedback(index)}
+                          disabled={msg.feedbackLoading}
+                          className="px-3 py-1.5 rounded-md text-xs font-semibold bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white transition-colors"
                         >
-                          <svg
-                            className="w-4 h-4"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                            stroke="currentColor"
-                            aria-hidden="true"
-                          >
-                            <path
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              strokeWidth="2"
-                              d="M10 14H5.236a2 2 0 01-1.789-2.894l3.5-7A2 2 0 018.736 3h4.018c.163 0 .326.02.485.06L17 4m-7 10v5a2 2 0 002 2h.096c.5 0 .905-.405.905-.904 0-.715.211-1.413.608-2.008L17 13V4m-7 10h2m5-10h2a2 2 0 012 2v6a2 2 0 01-2 2h-2.5"
-                            />
-                          </svg>
+                          {msg.feedbackLoading ? "Saving..." : "Submit Feedback"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCancelFeedback(index)}
+                          disabled={msg.feedbackLoading}
+                          className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
+                        >
+                          Cancel
                         </button>
                       </div>
                     </div>
+
+                    {msg.feedbackError && (
+                      <p className="text-xs text-rose-400">{msg.feedbackError}</p>
+                    )}
                   </div>
                 )}
               </div>
