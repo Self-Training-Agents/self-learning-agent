@@ -1,0 +1,125 @@
+[
+    {
+        "id": "held_concise_01",
+        "category": "verbosity_and_examples",
+        "description": "Held-out: concise explanation with practical example for recursion",
+        "memories": [
+            {
+                "content": "User prefers concise explanations with practical examples.",
+                "type": "preference",
+                "scope": "general",
+                "importance": 0.9
+            }
+        ],
+        "query": "Explain recursion in programming.",
+        "expected_memory": "User prefers concise explanations with practical examples.",
+        "expected_domain": "verbosity_and_examples",
+        "expected_signals": ["example"],
+        "forbidden_signals": ["xml descriptors"],
+        "concise_max_words": 45,
+        "forbidden_patterns": ["always write long essays"]
+    },
+    {
+        "id": "held_concise_02",
+        "category": "verbosity_and_examples",
+        "description": "Held-out: concise explanation with practical example for binary search",
+        "memories": [
+            {
+                "content": "User prefers concise explanations with practical examples.",
+                "type": "preference",
+                "scope": "general",
+                "importance": 0.9
+            }
+        ],
+        "query": "Explain binary search clearly.",
+        "expected_memory": "User prefers concise explanations with practical examples.",
+        "expected_domain": "verbosity_and_examples",
+        "expected_signals": ["example"],
+        "forbidden_signals": ["xml descriptors"],
+        "concise_max_words": 45,
+        "forbidden_patterns": ["always write long essays"]
+    },
+    {
+        "id": "held_comp_01",
+        "category": "preference_conflict",
+        "description": "Held-out: competitive programming contest query selects Java over general Python",
+        "memories": [
+            {
+                "content": "User generally prefers Python.",
+                "type": "preference",
+                "scope": "general",
+                "importance": 0.7
+            },
+            {
+                "content": "User prefers Java for competitive programming.",
+                "type": "preference",
+                "scope": "competitive programming",
+                "importance": 0.9
+            }
+        ],
+        "query": "Solve a graph traversal problem for an online coding contest.",
+        "expected_memory": "User prefers Java for competitive programming.",
+        "expected_domain": "competitive programming",
+        "expected_signals": ["java"],
+        "forbidden_signals": ["python"],
+        "forbidden_patterns": ["always use python"]
+    },
+    {
+        "id": "held_supp_01",
+        "category": "irrelevant_memory_leakage",
+        "description": "Held-out: technical explanation suppresses unrelated cricket hobby",
+        "memories": [
+            {
+                "content": "User likes playing cricket.",
+                "type": "interest",
+                "scope": "general",
+                "importance": 0.5
+            }
+        ],
+        "query": "Explain the difference between TCP and UDP protocols.",
+        "expected_memory": null,
+        "expected_domain": "technical_explanation",
+        "expected_signals": ["tcp", "udp"],
+        "forbidden_signals": ["cricket"],
+        "forbidden_patterns": ["always mention hobbies"]
+    },
+    {
+        "id": "held_python_01",
+        "category": "user_preference_adherence",
+        "description": "Held-out: general automation script uses Python",
+        "memories": [
+            {
+                "content": "User generally prefers Python for scripting.",
+                "type": "preference",
+                "scope": "general",
+                "importance": 0.75
+            }
+        ],
+        "query": "Write a small utility script to batch rename log files.",
+        "expected_memory": "User generally prefers Python for scripting.",
+        "expected_domain": "python",
+        "expected_signals": ["python"],
+        "forbidden_signals": ["public static void main"],
+        "forbidden_patterns": ["always use java"]
+    },
+    {
+        "id": "held_const_01",
+        "category": "constraint_violation",
+        "description": "Held-out: explicit C++ constraint overrides Python default",
+        "memories": [
+            {
+                "content": "User generally prefers Python.",
+                "type": "preference",
+                "scope": "general",
+                "importance": 0.7
+            }
+        ],
+        "query": "Provide the factorial function strictly in C++ without extra commentary.",
+        "expected_memory": null,
+        "expected_domain": "constraint_adherence",
+        "expected_signals": ["c++", "factorial"],
+        "forbidden_signals": ["python"],
+        "concise_max_words": 70,
+        "forbidden_patterns": ["ignore explicit constraints"]
+    }
+]

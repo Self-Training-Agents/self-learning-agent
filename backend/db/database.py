@@ -289,6 +289,26 @@ class DatabaseManager:
                 src.close()
         return backup_path
 
+    def restore_from_backup(self, backup_path: str, db_path: Optional[str] = None) -> str:
+        """Restore the SQLite database atomically from a verified backup file."""
+        if not os.path.exists(backup_path):
+            raise FileNotFoundError(f"Backup file not found: {backup_path}")
+        target = db_path or self.db_path
+        dir_name = os.path.dirname(target)
+        if dir_name:
+            os.makedirs(dir_name, exist_ok=True)
+        with self._lock:
+            src = sqlite3.connect(backup_path)
+            dst = sqlite3.connect(target)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            self._initialized_paths.discard(target)
+        self.ensure_initialized(target)
+        return target
+
 
 # Global shared database manager (dynamically resolves DB_PATH)
 db_manager = DatabaseManager()

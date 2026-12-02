@@ -22,7 +22,9 @@ def categorize_failure(query: str, comment: str = "", rating: str = "negative") 
         return "preference_conflict"
     if any(k in text for k in ("hobby", "hobbies", "cricket", "unrelated", "irrelevant", "leaked", "personal")):
         return "irrelevant_memory_leakage"
-    if any(k in text for k in ("format", "bullet", "concise", "constraint", "c++", "strictly", "length", "short")):
+    if any(k in text for k in ("too long", "unnecessarily long", "verbose", "wordy", "concise", "brief", "practical example", "examples")):
+        return "verbosity_and_examples"
+    if any(k in text for k in ("format", "bullet", "constraint", "c++", "strictly", "length", "short")):
         return "constraint_violation"
     if any(k in text for k in ("document", "pdf", "rag", "source", "missing context")):
         return "rag_context_missed"

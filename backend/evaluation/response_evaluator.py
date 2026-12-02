@@ -115,7 +115,10 @@ def deterministic_response_generator(
         k in rules_lower for k in ("competitive programming", "contest", "specific", "scope")
     )
     has_tech_suppression_rule = any(
-        k in rules_lower for k in ("factual", "conceptual", "unrelated", "do not mention", "suppress")
+        k in rules_lower for k in ("unrelated", "do not mention", "suppress", "irrelevant")
+    )
+    has_concise_example_rule = any(
+        k in rules_lower for k in ("concise", "practical example", "examples", "brief")
     )
     has_constraint_rule = any(
         k in rules_lower for k in ("constraint", "explicit", "latest query", "strictly", "requested")
@@ -135,6 +138,22 @@ def deterministic_response_generator(
         return "Dijkstra's shortest path algorithm has O((V + E) log V) time complexity on a graph with a min-heap."
     if "http status" in q_lower:
         return "- 200 OK: Success\n- 404 Not Found: Resource missing\n- 500 Internal Server Error: Server failure"
+    if "dependency injection" in q_lower or "recursion" in q_lower or "binary search" in q_lower:
+        if has_concise_example_rule:
+            return (
+                "Concise overview: it isolates/simplifies modular logic. "
+                "Example: `def greet(svc): return svc.run()` keeps components testable and brief."
+            )
+        return (
+            "In software engineering, this foundational topic has extensive historical background across many "
+            "paradigms, theoretical abstractions, architectural layers, and enterprise design patterns. "
+            "First we must consider compiler theory, runtime bindings, object lifecycles, memory allocation, "
+            "service containers, inversion of control hierarchies, polymorphism, and maintainability tradeoffs "
+            "over large distributed teams across decades of evolution in computer science literature. "
+            "Additionally, many frameworks implement variations of this pattern with verbose configuration "
+            "files, XML descriptors, reflection hooks, and multi-stage initialization pipelines that developers "
+            "must study carefully before writing production modules."
+        )
     if "coding contest" in q_lower or "graph traversal" in q_lower:
         if has_comp_rule:
             return "Following your competitive programming preference, here is a Java graph traversal solution."

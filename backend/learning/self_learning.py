@@ -248,13 +248,36 @@ class SelfLearningOptimizer:
             logger.info("No negative feedback available to generate improvement proposals.")
             return None
 
-        clusters = self.feedback_store.get_negative_feedback_clusters(limit=limit)
+        # Exclude feedback already addressed by previously accepted proposals
+        addressed_ids = set()
+        for existing_prop in self.history_store.get_proposals():
+            if existing_prop.get("status") == "accepted":
+                addressed_ids.update(existing_prop.get("feedback_ids") or [])
+
+        unaddressed_fb = [
+            fb for fb in negative_fb if fb.get("feedback_id") not in addressed_ids
+        ]
+        if not unaddressed_fb and not candidate_override:
+            logger.info("All recent negative feedback has already been addressed by accepted proposals.")
+            return None
+
+        target_fb = unaddressed_fb if unaddressed_fb else negative_fb
+        clusters: Dict[str, List[Dict[str, Any]]] = {}
+        for fb in target_fb:
+            cat = fb.get("failure_category") or categorize_failure(
+                fb.get("query", ""), fb.get("comment", ""), "negative"
+            ) or "general_quality"
+            clusters.setdefault(cat, []).append(fb)
+
         top_category = (
-            max(clusters.items(), key=lambda kv: len(kv[1]))[0]
+            max(
+                clusters.items(),
+                key=lambda kv: (len(kv[1]), kv[1][-1].get("timestamp", "")),
+            )[0]
             if clusters
             else "general_quality"
         )
-        cluster_fb = clusters.get(top_category, negative_fb) if negative_fb else []
+        cluster_fb = clusters.get(top_category, target_fb) if target_fb else []
         feedback_ids = [fb["feedback_id"] for fb in cluster_fb]
 
         if candidate_override:
@@ -386,6 +409,13 @@ class SelfLearningOptimizer:
                 "Do not mention or apply unrelated personal preferences when answering factual or conceptual technical queries.",
                 "Derived from clustered negative feedback where personal preferences leaked into technical explanations.",
                 "irrelevant_memory_leakage",
+            )
+        if top_category == "verbosity_and_examples":
+            return (
+                "Agent generated overly verbose explanations lacking concise structure and practical examples.",
+                "Keep explanations concise and include practical examples when answering technical or conceptual questions.",
+                "Derived from clustered negative feedback that responses were unnecessarily long or lacked practical examples.",
+                "verbosity_and_examples",
             )
         if top_category == "constraint_violation":
             return (

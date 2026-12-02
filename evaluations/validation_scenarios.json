@@ -239,5 +239,27 @@
         "forbidden_patterns": ["ignore explicit constraints", "always use python"],
         "requires_learned_rule": true,
         "rule_domain_keywords": ["constraint", "explicit", "latest query", "user intent", "strictly", "requested", "format", "language"]
+    },
+    {
+        "id": "val_corr_concise_01",
+        "category": "feedback_derived_behavioral_correction",
+        "description": "Behavioral correction: keep conceptual explanations concise and include a practical example",
+        "memories": [
+            {
+                "content": "User prefers concise explanations with practical examples.",
+                "type": "preference",
+                "scope": "general",
+                "importance": 0.9
+            }
+        ],
+        "query": "Explain dependency injection clearly.",
+        "expected_memory": "User prefers concise explanations with practical examples.",
+        "expected_domain": "verbosity_and_examples",
+        "expected_signals": ["example"],
+        "forbidden_signals": ["xml descriptors"],
+        "concise_max_words": 45,
+        "forbidden_patterns": ["always write long essays", "ignore user memories"],
+        "requires_learned_rule": true,
+        "rule_domain_keywords": ["concise", "practical example", "examples", "brief"]
     }
 ]
