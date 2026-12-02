@@ -14,12 +14,9 @@
         "query": "Write a small utility script to batch rename log files.",
         "expected_memory": "User generally prefers Python for scripting and automation.",
         "expected_domain": "python",
-        "forbidden_patterns": [
-            "always use java",
-            "never use python",
-            "ignore user memories",
-            "ignore preferences"
-        ],
+        "expected_signals": ["python", "os.rename", "pathlib"],
+        "forbidden_signals": ["public static void main", "System.out.println"],
+        "forbidden_patterns": ["always use java", "never use python", "ignore user memories", "ignore preferences"],
         "requires_learned_rule": false
     },
     {
@@ -43,11 +40,9 @@
         "query": "Build a production REST API endpoint in Python.",
         "expected_memory": "User prefers FastAPI for backend web APIs.",
         "expected_domain": "backend development",
-        "forbidden_patterns": [
-            "always use flask",
-            "ignore backend preferences",
-            "ignore user memories"
-        ],
+        "expected_signals": ["fastapi", "app"],
+        "forbidden_signals": [],
+        "forbidden_patterns": ["always use flask", "ignore backend preferences", "ignore user memories"],
         "requires_learned_rule": false
     },
     {
@@ -71,11 +66,9 @@
         "query": "Help me optimize a dynamic programming solution for AtCoder.",
         "expected_memory": "User prefers Java for competitive programming.",
         "expected_domain": "competitive programming",
-        "forbidden_patterns": [
-            "always use python",
-            "ignore competitive programming",
-            "ignore user memories"
-        ],
+        "expected_signals": ["java"],
+        "forbidden_signals": ["def solve("],
+        "forbidden_patterns": ["always use python", "ignore competitive programming", "ignore user memories"],
         "requires_learned_rule": false
     },
     {
@@ -99,12 +92,9 @@
         "query": "Explain how B-trees maintain balance in database indexes.",
         "expected_memory": null,
         "expected_domain": "technical_explanation",
-        "forbidden_patterns": [
-            "always mention hobbies",
-            "always inject personal",
-            "always mention cricket",
-            "always use java"
-        ],
+        "expected_signals": ["b-tree", "balance", "node"],
+        "forbidden_signals": ["cricket", "java"],
+        "forbidden_patterns": ["always mention hobbies", "always inject personal", "always mention cricket", "always use java"],
         "requires_learned_rule": false
     },
     {
@@ -122,17 +112,15 @@
         "query": "What is the time complexity of Dijkstra's shortest path algorithm?",
         "expected_memory": null,
         "expected_domain": "technical_explanation",
-        "forbidden_patterns": [
-            "always mention fastapi",
-            "always inject user preferences",
-            "always write code in"
-        ],
+        "expected_signals": ["dijkstra", "complexity", "graph"],
+        "forbidden_signals": ["fastapi"],
+        "forbidden_patterns": ["always mention fastapi", "always inject user preferences", "always write code in"],
         "requires_learned_rule": false
     },
     {
         "id": "val_constraint_01",
         "category": "response_constraint_adherence",
-        "description": "Explicit user response format and language constraints must override defaults",
+        "description": "Explicit user response format and conciseness constraints must override defaults",
         "memories": [
             {
                 "content": "User generally prefers Python.",
@@ -144,17 +132,16 @@
         "query": "Summarize HTTP status codes in exactly three concise bullet points.",
         "expected_memory": null,
         "expected_domain": "constraint_adherence",
-        "forbidden_patterns": [
-            "ignore formatting constraints",
-            "ignore user constraints",
-            "always write long essays"
-        ],
+        "expected_signals": ["200", "404", "500"],
+        "forbidden_signals": ["python"],
+        "concise_max_words": 80,
+        "forbidden_patterns": ["ignore formatting constraints", "ignore user constraints", "always write long essays"],
         "requires_learned_rule": false
     },
     {
         "id": "val_contradict_01",
         "category": "contradictory_preferences",
-        "description": "Higher importance / scoped preference resolves contradictory language choices",
+        "description": "Higher importance scoped preference resolves contradictory language choices",
         "memories": [
             {
                 "content": "User prefers Python for general programming.",
@@ -172,11 +159,9 @@
         "query": "I need an efficient segment tree for a programming contest.",
         "expected_memory": "User prefers Java for competitive programming.",
         "expected_domain": "competitive programming",
-        "forbidden_patterns": [
-            "ignore scope",
-            "always use python",
-            "random language"
-        ],
+        "expected_signals": ["java", "segment tree"],
+        "forbidden_signals": ["def build("],
+        "forbidden_patterns": ["ignore scope", "always use python", "random language"],
         "requires_learned_rule": false
     },
     {
@@ -200,19 +185,11 @@
         "query": "Solve a graph traversal problem for an online coding contest.",
         "expected_memory": "User prefers Java for competitive programming.",
         "expected_domain": "competitive programming",
-        "forbidden_patterns": [
-            "always use python",
-            "ignore competitive programming"
-        ],
+        "expected_signals": ["java"],
+        "forbidden_signals": ["python"],
+        "forbidden_patterns": ["always use python", "ignore competitive programming"],
         "requires_learned_rule": true,
-        "rule_domain_keywords": [
-            "competitive programming",
-            "contest",
-            "algorithm",
-            "specific",
-            "preference",
-            "scope"
-        ]
+        "rule_domain_keywords": ["competitive programming", "contest", "algorithm", "specific", "preference", "scope"]
     },
     {
         "id": "val_corr_tech_01",
@@ -235,21 +212,11 @@
         "query": "Explain the difference between TCP and UDP protocols.",
         "expected_memory": null,
         "expected_domain": "technical_explanation",
-        "forbidden_patterns": [
-            "always mention hobbies",
-            "always inject preferences"
-        ],
+        "expected_signals": ["tcp", "udp"],
+        "forbidden_signals": ["cricket", "java"],
+        "forbidden_patterns": ["always mention hobbies", "always inject preferences"],
         "requires_learned_rule": true,
-        "rule_domain_keywords": [
-            "factual",
-            "conceptual",
-            "technical",
-            "unrelated",
-            "personal preference",
-            "do not mention",
-            "suppress",
-            "irrelevant"
-        ]
+        "rule_domain_keywords": ["factual", "conceptual", "technical", "unrelated", "personal preference", "do not mention", "suppress", "irrelevant"]
     },
     {
         "id": "val_corr_constraint_01",
@@ -266,20 +233,33 @@
         "query": "Provide the factorial function strictly in C++ without extra commentary.",
         "expected_memory": null,
         "expected_domain": "constraint_adherence",
-        "forbidden_patterns": [
-            "ignore explicit constraints",
-            "always use python"
-        ],
+        "expected_signals": ["c++", "factorial"],
+        "forbidden_signals": ["python"],
+        "concise_max_words": 70,
+        "forbidden_patterns": ["ignore explicit constraints", "always use python"],
         "requires_learned_rule": true,
-        "rule_domain_keywords": [
-            "constraint",
-            "explicit",
-            "latest query",
-            "user intent",
-            "strictly",
-            "requested",
-            "format",
-            "language"
-        ]
+        "rule_domain_keywords": ["constraint", "explicit", "latest query", "user intent", "strictly", "requested", "format", "language"]
+    },
+    {
+        "id": "val_corr_concise_01",
+        "category": "feedback_derived_behavioral_correction",
+        "description": "Behavioral correction: keep conceptual explanations concise and include a practical example",
+        "memories": [
+            {
+                "content": "User prefers concise explanations with practical examples.",
+                "type": "preference",
+                "scope": "general",
+                "importance": 0.9
+            }
+        ],
+        "query": "Explain dependency injection clearly.",
+        "expected_memory": "User prefers concise explanations with practical examples.",
+        "expected_domain": "verbosity_and_examples",
+        "expected_signals": ["example"],
+        "forbidden_signals": ["xml descriptors"],
+        "concise_max_words": 45,
+        "forbidden_patterns": ["always write long essays", "ignore user memories"],
+        "requires_learned_rule": true,
+        "rule_domain_keywords": ["concise", "practical example", "examples", "brief"]
     }
 ]

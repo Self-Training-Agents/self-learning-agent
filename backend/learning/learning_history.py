@@ -1,135 +1,121 @@
-import os
 import json
 import logging
-import tempfile
 import uuid
-from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
+from backend.db.database import db_manager, utc_now
+
 logger = logging.getLogger("self_learning_agent.learning_history")
-
-LEARNING_HISTORY_FILE = "data/learning_history.json"
-
-
-def current_timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _atomic_write_json(file_path: str, data: Any) -> None:
-    dir_name = os.path.dirname(file_path) or "."
-    os.makedirs(dir_name, exist_ok=True)
-    temp_fd, temp_path = tempfile.mkstemp(dir=dir_name, prefix="lh_", suffix=".tmp")
-    try:
-        with open(temp_fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=False)
-        os.replace(temp_path, file_path)
-    except Exception as e:
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        raise e
 
 
 class LearningHistoryStore:
     """
-    Persistent store for improvement proposals, validation records,
-    rejected rules, and active accepted behavioral guidance rules.
+    SQLite-backed persistent store for improvement proposals, candidate validation
+    and before-vs-after evaluation records, rejected/inconclusive rules, and active guidelines.
     """
 
     def __init__(self, file_path: Optional[str] = None):
-        self._file_path = file_path
-
-    @property
-    def file_path(self) -> str:
-        return self._file_path or os.getenv("LEARNING_HISTORY_FILE", LEARNING_HISTORY_FILE)
-
-    def _empty_state(self) -> Dict[str, Any]:
-        return {
-            "active_guidance": [],
-            "rejected_rules": [],
-            "proposals": [],
-            "statistics": {
-                "total_proposals": 0,
-                "accepted_proposals": 0,
-                "rejected_proposals": 0,
-            }
-        }
-
-    def _load_data(self) -> Dict[str, Any]:
-        path = self.file_path
-        if not os.path.exists(path):
-            return self._empty_state()
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    data.setdefault("active_guidance", [])
-                    data.setdefault("rejected_rules", [])
-                    data.setdefault("proposals", [])
-                    data.setdefault("statistics", {})
-                    return data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Error loading learning history from {path}: {e}")
-
-        return self._empty_state()
-
-    def _save_data(self, data: Dict[str, Any]) -> None:
-        _atomic_write_json(self.file_path, data)
+        self._legacy_file_path = file_path
 
     def get_active_guidance(self) -> List[str]:
         """Returns ONLY validated, accepted behavioral rules for prompt injection."""
-        data = self._load_data()
-        return [
-            rule for rule in data.get("active_guidance", [])
-            if isinstance(rule, str) and rule.strip()
-        ]
+        with db_manager.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT rule_text FROM active_guidance WHERE is_active = 1 ORDER BY rule_id ASC"
+            ).fetchall()
+            return [r["rule_text"] for r in rows if r["rule_text"]]
 
     def get_rejected_rules(self) -> List[str]:
-        """Returns rules from rejected proposals (stored strictly separate from active guidance)."""
-        data = self._load_data()
-        return [
-            rule for rule in data.get("rejected_rules", [])
-            if isinstance(rule, str) and rule.strip()
-        ]
+        """Returns proposed rules that were rejected or inconclusive (never injected)."""
+        with db_manager.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT proposed_rule FROM learning_proposals WHERE status IN ('rejected', 'inconclusive') ORDER BY created_at ASC"
+            ).fetchall()
+            return [r["proposed_rule"] for r in rows if r["proposed_rule"]]
 
-    def get_proposals(self) -> List[Dict[str, Any]]:
-        """Returns all generated improvement proposals with validation outcomes."""
-        data = self._load_data()
-        return data.get("proposals", [])
+    def has_proposal_for_rule(self, proposed_rule: str) -> Optional[str]:
+        """Check if an identical rule was already accepted or rejected previously."""
+        if not proposed_rule or not proposed_rule.strip():
+            return None
+        target = proposed_rule.strip().lower()
+        with db_manager.read_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM learning_proposals WHERE LOWER(proposed_rule) = ? ORDER BY created_at DESC LIMIT 1",
+                (target,),
+            ).fetchone()
+            return row["status"] if row else None
 
-    def get_statistics(
+    def get_proposals(self, limit: Optional[int] = None, offset: int = 0) -> List[Dict[str, Any]]:
+        with db_manager.read_connection() as conn:
+            if limit is not None:
+                rows = conn.execute(
+                    "SELECT * FROM learning_proposals ORDER BY created_at ASC LIMIT ? OFFSET ?",
+                    (int(limit), int(offset)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM learning_proposals ORDER BY created_at ASC"
+                ).fetchall()
+
+            return [
+                {
+                    "proposal_id": r["proposal_id"],
+                    "timestamp": r["created_at"],
+                    "target_weakness": r["target_weakness"],
+                    "failure_category": r["failure_category"],
+                    "proposed_rule": r["proposed_rule"],
+                    "rationale": r["rationale"],
+                    "status": r["status"],
+                    "rejection_reason": r["rejection_reason"],
+                    "feedback_ids": json.loads(r["feedback_ids_json"]),
+                    "validation_results": json.loads(r["validation_results_json"]),
+                }
+                for r in rows
+            ]
+
+    def record_evaluation_result(
         self,
-        feedback_stats: Optional[Dict[str, int]] = None,
-        total_interactions: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Returns comprehensive summary statistics for dashboard and API display."""
-        data = self._load_data()
-        proposals = data.get("proposals", [])
-        accepted = [p for p in proposals if p.get("status") == "accepted"]
-        rejected = [p for p in proposals if p.get("status") == "rejected"]
-
-        fb = feedback_stats or {
-            "total_feedback": 0,
-            "positive_feedback": 0,
-            "negative_feedback": 0,
-            "neutral_feedback": 0,
-        }
-
-        stats = {
-            "total_interactions": total_interactions if total_interactions is not None else 0,
-            "total_feedback": fb.get("total_feedback", 0),
-            "positive_feedback": fb.get("positive_feedback", 0),
-            "negative_feedback": fb.get("negative_feedback", 0),
-            "neutral_feedback": fb.get("neutral_feedback", 0),
-            "total_proposals": len(proposals),
-            "accepted_proposals": len(accepted),
-            "rejected_proposals": len(rejected),
-            "active_rules_count": len(self.get_active_guidance()),
-            "acceptance_rate": round(len(accepted) / len(proposals) * 100, 2) if proposals else 0.0,
-        }
-        return stats
+        proposal_id: Optional[str],
+        eval_type: str,
+        evaluator_model: str,
+        baseline_score: float,
+        candidate_score: float,
+        improvement_delta: float,
+        total_cases: int,
+        passed_cases: int,
+        failed_cases: int,
+        inconclusive: bool = False,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        eval_id = str(uuid.uuid4())
+        now = utc_now()
+        with db_manager.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO evaluation_results (
+                    eval_id, proposal_id, eval_type, evaluator_model,
+                    baseline_score, candidate_score, improvement_delta,
+                    total_cases, passed_cases, failed_cases, inconclusive,
+                    details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eval_id,
+                    proposal_id,
+                    eval_type,
+                    evaluator_model,
+                    float(baseline_score),
+                    float(candidate_score),
+                    float(improvement_delta),
+                    int(total_cases),
+                    int(passed_cases),
+                    int(failed_cases),
+                    1 if inconclusive else 0,
+                    json.dumps(details or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return eval_id
 
     def record_proposal(
         self,
@@ -140,23 +126,86 @@ class LearningHistoryStore:
         status: str,
         feedback_ids: Optional[List[str]] = None,
         rejection_reason: Optional[str] = None,
+        failure_category: str = "general_quality",
     ) -> Dict[str, Any]:
         """
-        Record a proposal, its validation metrics, and store accepted vs rejected rules separately.
-        Rejected proposals NEVER enter active_guidance.
+        Atomically record a proposal, its validation metrics, and store accepted rules
+        in active_guidance while keeping rejected/inconclusive rules isolated.
         """
         norm_status = status.strip().lower()
-        if norm_status not in ("accepted", "rejected"):
-            raise ValueError("Proposal status must be 'accepted' or 'rejected'")
+        if norm_status not in ("accepted", "rejected", "inconclusive"):
+            raise ValueError("Proposal status must be 'accepted', 'rejected', or 'inconclusive'")
 
-        data = self._load_data()
         proposal_id = str(uuid.uuid4())
         clean_rule = proposed_rule.strip()
+        now = utc_now()
 
-        entry = {
+        with db_manager.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO learning_proposals (
+                    proposal_id, target_weakness, failure_category, proposed_rule,
+                    rationale, status, rejection_reason, feedback_ids_json,
+                    validation_results_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proposal_id,
+                    target_weakness.strip(),
+                    failure_category.strip() or "general_quality",
+                    clean_rule,
+                    rationale.strip(),
+                    norm_status,
+                    rejection_reason.strip() if rejection_reason else None,
+                    json.dumps(feedback_ids or [], ensure_ascii=False),
+                    json.dumps(validation_results or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+
+            if norm_status == "accepted" and clean_rule:
+                conn.execute(
+                    """
+                    INSERT INTO active_guidance (proposal_id, rule_text, failure_category, is_active, created_at)
+                    VALUES (?, ?, ?, 1, ?)
+                    ON CONFLICT(rule_text) DO NOTHING
+                    """,
+                    (proposal_id, clean_rule, failure_category, now),
+                )
+
+            if validation_results:
+                conn.execute(
+                    """
+                    INSERT INTO evaluation_results (
+                        eval_id, proposal_id, eval_type, evaluator_model,
+                        baseline_score, candidate_score, improvement_delta,
+                        total_cases, passed_cases, failed_cases, inconclusive,
+                        details_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        proposal_id,
+                        validation_results.get("eval_type", "before_vs_after_response"),
+                        validation_results.get("evaluator_model", "deterministic_rubric"),
+                        float(validation_results.get("baseline_score", 0.0)),
+                        float(validation_results.get("candidate_score", 0.0)),
+                        float(validation_results.get("improvement", 0.0)),
+                        int(validation_results.get("total_cases", 0)),
+                        int(validation_results.get("passed_cases", 0)),
+                        int(validation_results.get("failed_cases", 0)),
+                        1 if norm_status == "inconclusive" else 0,
+                        json.dumps(validation_results, ensure_ascii=False),
+                        now,
+                    ),
+                )
+
+        logger.info(f"Recorded proposal {proposal_id} with status: {norm_status}")
+        return {
             "proposal_id": proposal_id,
-            "timestamp": current_timestamp(),
+            "timestamp": now,
             "target_weakness": target_weakness.strip(),
+            "failure_category": failure_category,
             "proposed_rule": clean_rule,
             "rationale": rationale.strip(),
             "status": norm_status,
@@ -165,22 +214,105 @@ class LearningHistoryStore:
             "validation_results": validation_results,
         }
 
-        data.setdefault("proposals", []).append(entry)
+    def get_statistics(
+        self,
+        feedback_stats: Optional[Dict[str, Any]] = None,
+        total_interactions: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Compute genuine learning effectiveness metrics dynamically from SQLite."""
+        proposals = self.get_proposals()
+        accepted = [p for p in proposals if p.get("status") == "accepted"]
+        rejected = [p for p in proposals if p.get("status") == "rejected"]
+        inconclusive = [p for p in proposals if p.get("status") == "inconclusive"]
+        active_rules = self.get_active_guidance()
 
-        if norm_status == "accepted":
-            active = data.setdefault("active_guidance", [])
-            if clean_rule and clean_rule not in active:
-                active.append(clean_rule)
-        else:
-            rejected_list = data.setdefault("rejected_rules", [])
-            if clean_rule and clean_rule not in rejected_list:
-                rejected_list.append(clean_rule)
+        fb = feedback_stats or {
+            "total_feedback": 0,
+            "positive_feedback": 0,
+            "negative_feedback": 0,
+            "neutral_feedback": 0,
+            "positive_feedback_pct": 0.0,
+            "negative_feedback_pct": 0.0,
+            "repeated_mistake_frequency": {},
+        }
 
-        stats = data.setdefault("statistics", {})
-        stats["total_proposals"] = len(data["proposals"])
-        stats["accepted_proposals"] = len([p for p in data["proposals"] if p.get("status") == "accepted"])
-        stats["rejected_proposals"] = len([p for p in data["proposals"] if p.get("status") == "rejected"])
+        with db_manager.read_connection() as conn:
+            eval_rows = conn.execute(
+                """
+                SELECT e.proposal_id, e.baseline_score, e.candidate_score, e.improvement_delta,
+                       e.evaluator_model, e.details_json, e.created_at, p.status
+                FROM evaluation_results e
+                LEFT JOIN learning_proposals p ON e.proposal_id = p.proposal_id
+                ORDER BY e.created_at ASC
+                """
+            ).fetchall()
 
-        self._save_data(data)
-        logger.info(f"Recorded proposal {proposal_id} with status: {norm_status}")
-        return entry
+        baseline_scores = [float(r["baseline_score"]) for r in eval_rows if r["baseline_score"] is not None]
+        accepted_after_scores = [
+            float(r["candidate_score"]) for r in eval_rows if r["status"] == "accepted"
+        ]
+
+        consistency_scores = []
+        historical_comparisons = []
+        for r in eval_rows:
+            try:
+                details = json.loads(r["details_json"])
+            except json.JSONDecodeError:
+                details = {}
+            cand_criteria = details.get("candidate_criteria", {})
+            if isinstance(cand_criteria, dict) and "consistency" in cand_criteria:
+                consistency_scores.append(float(cand_criteria["consistency"]))
+            historical_comparisons.append({
+                "proposal_id": r["proposal_id"],
+                "timestamp": r["created_at"],
+                "status": r["status"],
+                "baseline_score": float(r["baseline_score"]),
+                "candidate_score": float(r["candidate_score"]),
+                "improvement_delta": float(r["improvement_delta"]),
+                "evaluator_model": r["evaluator_model"],
+            })
+
+        total_props = len(proposals)
+        acceptance_rate = round(len(accepted) / total_props * 100, 2) if total_props else 0.0
+        before_avg = round(sum(baseline_scores) / len(baseline_scores), 2) if baseline_scores else 0.0
+        after_avg = (
+            round(sum(accepted_after_scores) / len(accepted_after_scores), 2)
+            if accepted_after_scores
+            else before_avg
+        )
+        consistency_avg = (
+            round(sum(consistency_scores) / len(consistency_scores), 2)
+            if consistency_scores
+            else 0.0
+        )
+
+        # Retention rate: percentage of accepted proposals whose rules remain active without subsequent regression
+        retained = sum(
+            1 for p in accepted
+            if p.get("proposed_rule") in active_rules
+            and not (p.get("validation_results") or {}).get("regressions")
+        )
+        retention_rate = round(retained / len(accepted) * 100, 2) if accepted else 0.0
+
+        return {
+            "total_interactions": total_interactions if total_interactions is not None else 0,
+            "total_feedback": fb.get("total_feedback", 0),
+            "positive_feedback": fb.get("positive_feedback", 0),
+            "negative_feedback": fb.get("negative_feedback", 0),
+            "neutral_feedback": fb.get("neutral_feedback", 0),
+            "positive_feedback_pct": fb.get("positive_feedback_pct", 0.0),
+            "negative_feedback_pct": fb.get("negative_feedback_pct", 0.0),
+            "repeated_mistake_frequency": fb.get("repeated_mistake_frequency", {}),
+            "total_proposals": total_props,
+            "accepted_proposals": len(accepted),
+            "rejected_proposals": len(rejected),
+            "inconclusive_proposals": len(inconclusive),
+            "active_rules_count": len(active_rules),
+            "acceptance_rate": acceptance_rate,
+            "candidate_validation_success_rate": acceptance_rate,
+            "before_learning_avg_score": before_avg,
+            "after_learning_avg_score": after_avg,
+            "behavioral_consistency": consistency_avg,
+            "improvement_retention_rate": retention_rate,
+            "historical_comparisons": historical_comparisons,
+        }

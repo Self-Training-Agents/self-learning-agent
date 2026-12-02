@@ -2,7 +2,14 @@ import logging
 import re
 from typing import List, Dict, Any, Union, Optional
 
-from backend.config import get_client, MODEL_NAME, is_gemini_configured
+from backend.config import (
+    get_client,
+    MODEL_NAME,
+    is_gemini_configured,
+    call_with_retry,
+    GeminiConfigError,
+    sanitize_error_message,
+)
 from backend.agent.state import AgentState
 
 logger = logging.getLogger("self_learning_agent.agent")
@@ -44,7 +51,7 @@ def build_system_instruction(
     guidance_rules: Optional[List[str]] = None,
 ) -> str:
     """
-    Constructs the system prompt with clear privilege separation:
+    Constructs the system prompt with strict privilege separation:
     1. Core base system instructions & non-overridable safety boundaries.
     2. Validated behavioral guidelines (sanitized, accepted rules only).
     3. Relevant user memories (reference context).
@@ -55,6 +62,7 @@ def build_system_instruction(
     else:
         from backend.learning.learning_history import LearningHistoryStore
         active_rules = LearningHistoryStore().get_active_guidance()
+
     safe_rules = []
     for rule in (active_rules or []):
         sanitized = _sanitize_context_line(rule)
@@ -118,9 +126,7 @@ def run_agent(
     guidance_rules: Optional[List[str]] = None,
 ) -> str:
     """
-    Calls Gemini to generate a response given conversation history,
-    optional long-term user memories, optional RAG document chunks,
-    and validated behavioral guidance rules.
+    Calls Gemini (with retry, timeout, and error classification) to generate a response.
     """
     if isinstance(messages, dict):
         state = messages
@@ -133,7 +139,7 @@ def run_agent(
         raise ValueError("Cannot run agent with empty messages history.")
 
     if not is_gemini_configured():
-        raise ValueError("GEMINI_API_KEY is not configured in the environment.")
+        raise GeminiConfigError("GEMINI_API_KEY is not configured in the environment.")
 
     from google.genai import types
 
@@ -157,8 +163,8 @@ def run_agent(
 
     client = get_client()
 
-    try:
-        response = client.models.generate_content(
+    def _generate():
+        return client.models.generate_content(
             model=MODEL_NAME,
             contents=gemini_contents,
             config=types.GenerateContentConfig(
@@ -166,11 +172,13 @@ def run_agent(
             )
         )
 
+    try:
+        response = call_with_retry(_generate, operation_name="gemini_run_agent")
         if not response or not hasattr(response, "text") or not response.text:
-            return "I was unable to generate a response at this time."
-
+            raise RuntimeError("Gemini returned an empty or invalid response.")
         return response.text.strip()
-
+    except GeminiConfigError:
+        raise
     except Exception as e:
-        logger.error(f"Gemini API invocation error: {e}")
-        raise RuntimeError(f"Model generation error: {e}") from e
+        logger.error(f"Gemini agent execution failed: {sanitize_error_message(e)}")
+        raise

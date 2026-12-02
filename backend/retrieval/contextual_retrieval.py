@@ -106,6 +106,21 @@ CONTEXT_MAP = {
         "work on"
     ],
 
+    "explanation style": [
+        "explain",
+        "explanation",
+        "explanations",
+        "concise",
+        "brief",
+        "example",
+        "examples",
+        "practical",
+        "summary",
+        "summarize",
+        "overview",
+        "describe"
+    ],
+
     "general": []
 
 }

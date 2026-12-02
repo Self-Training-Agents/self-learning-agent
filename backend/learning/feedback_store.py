@@ -1,66 +1,46 @@
-import os
 import json
 import logging
-import tempfile
 import uuid
-from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
-logger = logging.getLogger("self_learning_agent.feedback")
+from backend.db.database import db_manager, utc_now
 
-FEEDBACK_STORAGE_FILE = "data/feedback_store.json"
-INTERACTIONS_STORAGE_FILE = "data/interactions_store.json"
+logger = logging.getLogger("self_learning_agent.feedback")
 
 
 class DuplicateFeedbackError(ValueError):
     """Raised when feedback has already been submitted for a given interaction."""
 
 
-def current_timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def categorize_failure(query: str, comment: str = "", rating: str = "negative") -> Optional[str]:
+    """Classify negative feedback into a structured failure category for clustering."""
+    if rating != "negative":
+        return None
+    text = f"{query} {comment}".lower()
 
-
-def _atomic_write_json(file_path: str, data: Any) -> None:
-    dir_name = os.path.dirname(file_path) or "."
-    os.makedirs(dir_name, exist_ok=True)
-    temp_fd, temp_path = tempfile.mkstemp(dir=dir_name, prefix="fb_", suffix=".tmp")
-    try:
-        with open(temp_fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=False)
-        os.replace(temp_path, file_path)
-    except Exception as e:
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-        raise e
+    if any(k in text for k in ("contest", "codeforces", "leetcode", "codechef", "competitive", "wrong language", "prefer java", "prefer python")):
+        return "preference_conflict"
+    if any(k in text for k in ("hobby", "hobbies", "cricket", "unrelated", "irrelevant", "leaked", "personal")):
+        return "irrelevant_memory_leakage"
+    if any(k in text for k in ("too long", "unnecessarily long", "verbose", "wordy", "concise", "brief", "practical example", "examples")):
+        return "verbosity_and_examples"
+    if any(k in text for k in ("format", "bullet", "constraint", "c++", "strictly", "length", "short")):
+        return "constraint_violation"
+    if any(k in text for k in ("document", "pdf", "rag", "source", "missing context")):
+        return "rag_context_missed"
+    if any(k in text for k in ("incomplete", "missing", "didn't answer", "did not answer")):
+        return "incomplete_response"
+    return "general_quality"
 
 
 class InteractionStore:
     """
-    Persistent store for chat interactions so feedback submitted against
-    an interaction_id remains valid even after backend restarts.
+    Persistent SQLite store for chat interactions so feedback submitted against
+    an interaction_id remains valid across backend restarts.
     """
 
     def __init__(self, file_path: Optional[str] = None):
-        self._file_path = file_path
-
-    @property
-    def file_path(self) -> str:
-        return self._file_path or os.getenv("INTERACTIONS_STORAGE_FILE", INTERACTIONS_STORAGE_FILE)
-
-    def _load_all(self) -> Dict[str, Dict[str, Any]]:
-        path = self.file_path
-        if not os.path.exists(path):
-            return {}
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, dict) else {}
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Error reading interactions store {path}: {e}")
-            return {}
+        self._legacy_file_path = file_path
 
     def record_interaction(
         self,
@@ -74,12 +54,42 @@ class InteractionStore:
         applied_guidance: Optional[List[str]] = None,
         latency_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        data = self._load_all()
-        entry = {
+        now = utc_now()
+        clean_uid = (user_id or "demo_user").strip()
+        clean_sid = (session_id or "default").strip()
+
+        with db_manager.transaction() as conn:
+            db_manager.ensure_user_and_session(conn, clean_uid, clean_sid)
+            conn.execute(
+                """
+                INSERT INTO interactions (
+                    interaction_id, user_id, session_id, query, response,
+                    memories_used_json, rag_chunks_used_json, applied_guidance_json,
+                    latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(interaction_id) DO UPDATE SET
+                    response = excluded.response,
+                    latency_ms = excluded.latency_ms
+                """,
+                (
+                    interaction_id,
+                    clean_uid,
+                    clean_sid,
+                    query,
+                    response,
+                    json.dumps(memories_used or [], ensure_ascii=False),
+                    json.dumps(rag_chunks_used or [], ensure_ascii=False),
+                    json.dumps(applied_guidance or [], ensure_ascii=False),
+                    latency_ms,
+                    now,
+                ),
+            )
+
+        return {
             "interaction_id": interaction_id,
-            "timestamp": current_timestamp(),
-            "user_id": user_id,
-            "session_id": session_id,
+            "timestamp": now,
+            "user_id": clean_uid,
+            "session_id": clean_sid,
             "query": query,
             "response": response,
             "memories_used": memories_used or [],
@@ -87,49 +97,85 @@ class InteractionStore:
             "applied_guidance": applied_guidance or [],
             "latency_ms": latency_ms,
         }
-        data[interaction_id] = entry
-        _atomic_write_json(self.file_path, data)
-        return entry
 
     def get_interaction(self, interaction_id: str) -> Optional[Dict[str, Any]]:
         if not interaction_id:
             return None
-        return self._load_all().get(interaction_id)
+        with db_manager.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM interactions WHERE interaction_id = ?",
+                (interaction_id.strip(),),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "interaction_id": row["interaction_id"],
+                "timestamp": row["created_at"],
+                "user_id": row["user_id"],
+                "session_id": row["session_id"],
+                "query": row["query"],
+                "response": row["response"],
+                "memories_used": json.loads(row["memories_used_json"]),
+                "rag_chunks_used": json.loads(row["rag_chunks_used_json"]),
+                "applied_guidance": json.loads(row["applied_guidance_json"]),
+                "latency_ms": row["latency_ms"],
+            }
 
     def count_interactions(self) -> int:
-        return len(self._load_all())
+        with db_manager.read_connection() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM interactions").fetchone()
+            return int(row["cnt"]) if row else 0
 
 
 class FeedbackStore:
     """
-    Crash-safe persistent storage for user feedback on interactions.
-    Records positive, negative, or neutral ratings alongside query, response,
-    memories used, RAG chunks used, optional user comments, and interaction ID.
+    SQLite-backed transactional storage for explicit user feedback.
+    Supports positive/negative/neutral ratings, duplicate prevention per interaction,
+    failure categorization, clustering, and concurrent access safety.
     """
 
     def __init__(self, file_path: Optional[str] = None):
-        self._file_path = file_path
+        self._legacy_file_path = file_path
 
-    @property
-    def file_path(self) -> str:
-        return self._file_path or os.getenv("FEEDBACK_STORAGE_FILE", FEEDBACK_STORAGE_FILE)
+    def _row_to_dict(self, row) -> Dict[str, Any]:
+        return {
+            "feedback_id": row["feedback_id"],
+            "interaction_id": row["interaction_ref"] or row["interaction_id"],
+            "timestamp": row["created_at"],
+            "user_id": row["user_id"],
+            "session_id": row["session_id"],
+            "query": row["query"],
+            "response": row["response"],
+            "rating": row["rating"],
+            "failure_category": row["failure_category"],
+            "comment": row["comment"],
+            "memories_used": json.loads(row["memories_used_json"]),
+            "rag_chunks_used": json.loads(row["rag_chunks_used_json"]),
+            "applied_guidance": json.loads(row["applied_guidance_json"]),
+            "metadata": json.loads(row["metadata_json"]),
+        }
 
-    def load_feedback(self) -> List[Dict[str, Any]]:
-        path = self.file_path
-        if not os.path.exists(path):
-            return []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else []
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Error reading feedback store {path}: {e}")
-            return []
+    def load_feedback(self, limit: Optional[int] = None, offset: int = 0) -> List[Dict[str, Any]]:
+        with db_manager.read_connection() as conn:
+            if limit is not None:
+                rows = conn.execute(
+                    "SELECT * FROM feedback ORDER BY created_at ASC LIMIT ? OFFSET ?",
+                    (int(limit), int(offset)),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM feedback ORDER BY created_at ASC").fetchall()
+            return [self._row_to_dict(r) for r in rows]
 
     def has_feedback_for_interaction(self, interaction_id: str) -> bool:
         if not interaction_id:
             return False
-        return any(fb.get("interaction_id") == interaction_id for fb in self.load_feedback())
+        clean = interaction_id.strip()
+        with db_manager.read_connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM feedback WHERE interaction_id = ? OR interaction_ref = ?",
+                (clean, clean),
+            ).fetchone()
+            return row is not None
 
     def record_feedback(
         self,
@@ -145,7 +191,7 @@ class FeedbackStore:
         comment: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Record explicit user feedback on a conversation interaction."""
+        """Record explicit user feedback inside an atomic SQLite transaction."""
         if not query or not str(query).strip():
             raise ValueError("Query cannot be empty.")
         if not response or not str(response).strip():
@@ -155,53 +201,129 @@ class FeedbackStore:
         if norm_rating not in ("positive", "negative", "neutral"):
             raise ValueError("Rating must be 'positive', 'negative', or 'neutral'")
 
-        feedbacks = self.load_feedback()
+        clean_uid = (user_id or "demo_user").strip()
+        clean_sid = (session_id or "default").strip()
+        clean_comment = str(comment).strip() if comment else ""
+        clean_iid = str(interaction_id).strip() if interaction_id else str(uuid.uuid4())
+        feedback_id = str(uuid.uuid4())
+        failure_cat = categorize_failure(str(query), clean_comment, norm_rating)
+        now = utc_now()
 
-        if interaction_id:
-            clean_iid = str(interaction_id).strip()
-            if any(fb.get("interaction_id") == clean_iid for fb in feedbacks):
+        with db_manager.transaction() as conn:
+            db_manager.ensure_user_and_session(conn, clean_uid, clean_sid)
+
+            existing = conn.execute(
+                "SELECT 1 FROM feedback WHERE interaction_id = ? OR interaction_ref = ?",
+                (clean_iid, clean_iid),
+            ).fetchone()
+            if existing:
                 raise DuplicateFeedbackError(
                     f"Feedback has already been submitted for interaction '{clean_iid}'."
                 )
-        else:
-            clean_iid = str(uuid.uuid4())
 
-        entry = {
-            "feedback_id": str(uuid.uuid4()),
+            # Bind FK if interaction row exists; otherwise NULL so direct feedback still persists
+            fk_iid = None
+            int_row = conn.execute(
+                "SELECT 1 FROM interactions WHERE interaction_id = ?",
+                (clean_iid,),
+            ).fetchone()
+            if int_row:
+                fk_iid = clean_iid
+
+            conn.execute(
+                """
+                INSERT INTO feedback (
+                    feedback_id, interaction_id, interaction_ref, user_id, session_id, query, response,
+                    rating, failure_category, comment, memories_used_json,
+                    rag_chunks_used_json, applied_guidance_json, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    feedback_id,
+                    fk_iid,
+                    clean_iid,
+                    clean_uid,
+                    clean_sid,
+                    str(query).strip(),
+                    str(response).strip(),
+                    norm_rating,
+                    failure_cat,
+                    clean_comment,
+                    json.dumps(memories_used or [], ensure_ascii=False),
+                    json.dumps(rag_chunks_used or [], ensure_ascii=False),
+                    json.dumps(applied_guidance or [], ensure_ascii=False),
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+
+        logger.info(f"Recorded {norm_rating} feedback for user {clean_uid} (ID: {feedback_id})")
+        return {
+            "feedback_id": feedback_id,
             "interaction_id": clean_iid,
-            "timestamp": current_timestamp(),
-            "user_id": (user_id or "demo_user").strip(),
-            "session_id": (session_id or "default").strip(),
+            "timestamp": now,
+            "user_id": clean_uid,
+            "session_id": clean_sid,
             "query": str(query).strip(),
             "response": str(response).strip(),
             "rating": norm_rating,
-            "comment": str(comment).strip() if comment else "",
+            "failure_category": failure_cat,
+            "comment": clean_comment,
             "memories_used": memories_used or [],
             "rag_chunks_used": rag_chunks_used or [],
             "applied_guidance": applied_guidance or [],
             "metadata": metadata or {},
         }
 
-        feedbacks.append(entry)
-        _atomic_write_json(self.file_path, feedbacks)
-        logger.info(f"Recorded {norm_rating} feedback for user {entry['user_id']} (ID: {entry['feedback_id']})")
-        return entry
-
     def get_negative_feedback(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Retrieve recent negative feedback entries for failure pattern analysis."""
-        all_fb = self.load_feedback()
-        negative = [fb for fb in all_fb if fb.get("rating") == "negative"]
-        return negative[-limit:]
+        with db_manager.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM feedback WHERE rating = 'negative' ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._row_to_dict(r) for r in reversed(rows)]
 
-    def get_feedback_stats(self) -> Dict[str, int]:
-        """Compute aggregate counts across all recorded feedback."""
-        all_fb = self.load_feedback()
-        positive = sum(1 for fb in all_fb if fb.get("rating") == "positive")
-        negative = sum(1 for fb in all_fb if fb.get("rating") == "negative")
-        neutral = sum(1 for fb in all_fb if fb.get("rating") == "neutral")
-        return {
-            "total_feedback": len(all_fb),
-            "positive_feedback": positive,
-            "negative_feedback": negative,
-            "neutral_feedback": neutral,
-        }
+    def get_negative_feedback_clusters(self, limit: int = 50) -> Dict[str, List[Dict[str, Any]]]:
+        """Group negative feedback by diagnosed failure_category."""
+        negatives = self.get_negative_feedback(limit=limit)
+        clusters: Dict[str, List[Dict[str, Any]]] = {}
+        for fb in negatives:
+            cat = fb.get("failure_category") or categorize_failure(
+                fb.get("query", ""), fb.get("comment", ""), "negative"
+            ) or "general_quality"
+            clusters.setdefault(cat, []).append(fb)
+        return clusters
+
+    def get_feedback_stats(self) -> Dict[str, Any]:
+        with db_manager.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT rating, failure_category, COUNT(*) AS cnt FROM feedback GROUP BY rating, failure_category"
+            ).fetchall()
+            total = 0
+            positive = 0
+            negative = 0
+            neutral = 0
+            mistake_freq: Dict[str, int] = {}
+
+            for r in rows:
+                cnt = int(r["cnt"])
+                total += cnt
+                rating = r["rating"]
+                if rating == "positive":
+                    positive += cnt
+                elif rating == "negative":
+                    negative += cnt
+                    cat = r["failure_category"] or "general_quality"
+                    mistake_freq[cat] = mistake_freq.get(cat, 0) + cnt
+                else:
+                    neutral += cnt
+
+            return {
+                "total_feedback": total,
+                "positive_feedback": positive,
+                "negative_feedback": negative,
+                "neutral_feedback": neutral,
+                "positive_feedback_pct": round(positive / total * 100, 2) if total else 0.0,
+                "negative_feedback_pct": round(negative / total * 100, 2) if total else 0.0,
+                "repeated_mistake_frequency": mistake_freq,
+            }

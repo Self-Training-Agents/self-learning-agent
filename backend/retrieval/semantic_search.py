@@ -1,7 +1,9 @@
 import math
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
+
 from backend.memory.memory_store import load_memories
+from backend.memory.memory_scorer import recency_score, resolve_memory_conflicts
 from backend.retrieval.contextual_retrieval import (
     search_memories_contextually,
     detect_context,
@@ -12,9 +14,10 @@ from backend.retrieval.contextual_retrieval import (
 
 logger = logging.getLogger("self_learning_agent.retrieval")
 
-SEMANTIC_WEIGHT = 0.5
-CONTEXT_WEIGHT = 0.3
-IMPORTANCE_WEIGHT = 0.2
+SEMANTIC_WEIGHT = 0.45
+CONTEXT_WEIGHT = 0.30
+IMPORTANCE_WEIGHT = 0.15
+RECENCY_WEIGHT = 0.10
 
 
 def cosine_similarity(vec1: List[float], vec2: List[float]) -> float:
@@ -64,13 +67,16 @@ def semantic_search(user_id: str, query: str, top_k: int = 5) -> List[Dict[str, 
         return []
 
 
-def combined_rerank_search(user_id: str, query: str, top_k: int = 5, top_n_candidates: int = 20) -> List[Dict[str, Any]]:
+def combined_rerank_search(
+    user_id: str,
+    query: str,
+    top_k: int = 5,
+    top_n_candidates: int = 20,
+    session_messages: Optional[List[Dict[str, str]]] = None,
+) -> List[Dict[str, Any]]:
     """
-    Combined Semantic + Contextual Reranking Pipeline.
-    1. Attempts semantic retrieval for candidates.
-    2. If embeddings are unavailable, falls back cleanly to contextual retrieval.
-    3. Scores candidates based on context and importance.
-    4. Normalizes and combines scores for a final ranking.
+    Combined Semantic + Contextual + Recency + Conflict-Resolved Reranking Pipeline.
+    Supports optional session_messages for session-aware retrieval context.
     """
     if not query or not query.strip():
         return []
@@ -79,23 +85,36 @@ def combined_rerank_search(user_id: str, query: str, top_k: int = 5, top_n_candi
     if not memories:
         return []
 
+    # Enrich context detection with recent user messages from session if provided
+    effective_context_query = query
+    if session_messages:
+        recent_user_turns = [
+            m.get("content", "")
+            for m in session_messages[-4:]
+            if m.get("role") == "user" and m.get("content")
+        ]
+        if recent_user_turns:
+            effective_context_query = " ".join(recent_user_turns[-2:] + [query])
+
     semantic_results = semantic_search(user_id, query, top_k=top_n_candidates)
 
     if not semantic_results:
-        contextual_memories = search_memories_contextually(user_id, query)
+        contextual_memories = search_memories_contextually(user_id, effective_context_query)
+        resolved = resolve_memory_conflicts(contextual_memories)
         return [
             {
                 "memory": mem,
                 "semantic_score": 0.0,
                 "context_score": 1.0,
                 "importance_score": float(mem.get("importance", 0.0)),
-                "final_score": 1.0,
+                "recency_score": recency_score(mem),
+                "final_score": 0.7 + 0.2 * float(mem.get("importance", 0.0)) + 0.1 * recency_score(mem),
             }
-            for mem in contextual_memories[:top_k]
+            for mem in resolved[:top_k]
         ]
 
-    detected_contexts = detect_context(query)
-    query_words = meaningful_words(query)
+    detected_contexts = detect_context(effective_context_query)
+    query_words = meaningful_words(effective_context_query)
 
     raw_candidates = []
     for res in semantic_results:
@@ -103,6 +122,7 @@ def combined_rerank_search(user_id: str, query: str, top_k: int = 5, top_n_candi
         content = res.get("content", "").lower()
         scope = res.get("scope", "").lower()
         importance_score = float(res.get("importance", 0.0))
+        rec_score = recency_score(res)
 
         content_words = meaningful_words(content)
         scope_words = meaningful_words(scope)
@@ -125,19 +145,25 @@ def combined_rerank_search(user_id: str, query: str, top_k: int = 5, top_n_candi
             "memory": res,
             "semantic_score": semantic_score,
             "raw_context": raw_context,
-            "importance_score": importance_score
+            "importance_score": importance_score,
+            "recency_score": rec_score,
         })
 
     max_context = max([c["raw_context"] for c in raw_candidates]) if raw_candidates else 0.0
 
+    # Filter irrelevant candidates when semantic similarity is low and context overlap is zero
     final_results = []
     for c in raw_candidates:
         context_score = (c["raw_context"] / max_context) if max_context > 0 else 0.0
 
+        if c["raw_context"] == 0.0 and c["semantic_score"] < 0.35:
+            continue
+
         final_score = (
-            (SEMANTIC_WEIGHT * c["semantic_score"]) +
-            (CONTEXT_WEIGHT * context_score) +
-            (IMPORTANCE_WEIGHT * c["importance_score"])
+            (SEMANTIC_WEIGHT * c["semantic_score"])
+            + (CONTEXT_WEIGHT * context_score)
+            + (IMPORTANCE_WEIGHT * c["importance_score"])
+            + (RECENCY_WEIGHT * c["recency_score"])
         )
 
         final_results.append({
@@ -145,7 +171,8 @@ def combined_rerank_search(user_id: str, query: str, top_k: int = 5, top_n_candi
             "semantic_score": c["semantic_score"],
             "context_score": context_score,
             "importance_score": c["importance_score"],
-            "final_score": final_score
+            "recency_score": c["recency_score"],
+            "final_score": final_score,
         })
 
     final_results.sort(key=lambda x: x["final_score"], reverse=True)
