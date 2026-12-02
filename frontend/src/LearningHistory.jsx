@@ -17,6 +17,7 @@ const KNOWN_CATEGORIES = [
 ];
 
 function LearningHistory() {
+  const [activeTab, setActiveTab] = useState("memory");
   const [userId, setUserId] = useState("demo_user");
   const [inputUserId, setInputUserId] = useState("demo_user");
   const [memories, setMemories] = useState([]);
@@ -25,16 +26,26 @@ function LearningHistory() {
   const [activeFilter, setActiveFilter] = useState("all");
   const [refreshCount, setRefreshCount] = useState(0);
 
+  // Self-Improvement State (Feedback & Behavioral Guidelines)
+  const [learningHistory, setLearningHistory] = useState(null);
+  const [learningLoading, setLearningLoading] = useState(true);
+  const [learningError, setLearningError] = useState(null);
+  const [proposalFilter, setProposalFilter] = useState("all");
+  const [optimizing, setOptimizing] = useState(false);
+  const [optimizeMessage, setOptimizeMessage] = useState(null);
+
   // ─── API Integration with Cancellation Cleanup ─────────────────────────────
   useEffect(() => {
     let ignore = false;
 
     async function fetchLearningData() {
-      try {
-        const response = await fetch(
-          `http://127.0.0.1:8000/memories/${encodeURIComponent(userId.trim())}`
-        );
+      const [memResult, histResult] = await Promise.allSettled([
+        fetch(`http://127.0.0.1:8000/memories/${encodeURIComponent(userId.trim())}`),
+        fetch("http://127.0.0.1:8000/learning/history"),
+      ]);
 
+      if (memResult.status === "fulfilled") {
+        const response = memResult.value;
         if (!response.ok) {
           let errorDetail = `Backend returned status ${response.status} (${response.statusText})`;
           try {
@@ -46,34 +57,50 @@ function LearningHistory() {
                   : JSON.stringify(errData.detail);
             }
           } catch {
-            // Ignore JSON parsing errors for error responses
+            // Ignore JSON parse errors
           }
-          throw new Error(errorDetail);
+          if (!ignore) {
+            setError(errorDetail);
+            setMemories([]);
+          }
+        } else {
+          try {
+            const data = await response.json();
+            if (!ignore) {
+              setMemories(Array.isArray(data.memories) ? data.memories : []);
+              setError(null);
+            }
+          } catch {
+            if (!ignore) {
+              setError("Failed to parse memories response.");
+              setMemories([]);
+            }
+          }
         }
+      } else if (!ignore) {
+        setError("Cannot connect to the AI backend. Please make sure the backend server is running.");
+        setMemories([]);
+      }
 
-        const data = await response.json();
-        if (!ignore) {
-          setMemories(Array.isArray(data.memories) ? data.memories : []);
-          setError(null);
-        }
-      } catch (err) {
-        if (!ignore) {
-          console.error("Learning history fetch error:", err);
-          let errorMessage = err.message || "Failed to load learning history.";
-          if (
-            err.message &&
-            err.message.toLowerCase().includes("failed to fetch")
-          ) {
-            errorMessage =
-              "Cannot connect to the AI backend. Please make sure the backend server is running.";
+      if (histResult.status === "fulfilled" && histResult.value.ok) {
+        try {
+          const histData = await histResult.value.json();
+          if (!ignore) {
+            setLearningHistory(histData);
+            setLearningError(null);
           }
-          setError(errorMessage);
-          setMemories([]);
+        } catch {
+          if (!ignore) {
+            setLearningError("Failed to parse learning history response.");
+          }
         }
-      } finally {
-        if (!ignore) {
-          setLoading(false);
-        }
+      } else if (!ignore) {
+        setLearningError("Unable to load behavioral self-improvement history from backend.");
+      }
+
+      if (!ignore) {
+        setLoading(false);
+        setLearningLoading(false);
       }
     }
 
@@ -85,6 +112,29 @@ function LearningHistory() {
       ignore = true;
     };
   }, [userId, refreshCount]);
+
+  const handleRunOptimization = async () => {
+    setOptimizing(true);
+    setOptimizeMessage(null);
+    setLearningError(null);
+    try {
+      const res = await fetch("http://127.0.0.1:8000/learning/optimize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: 10 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.detail || `Optimization failed with status ${res.status}`);
+      }
+      setOptimizeMessage(data.message || "Optimization completed.");
+      setRefreshCount((c) => c + 1);
+    } catch (err) {
+      setLearningError(err.message || "Failed to run self-learning optimization.");
+    } finally {
+      setOptimizing(false);
+    }
+  };
 
   // ─── User Actions ─────────────────────────────────────────────────────────
   const handleUserSubmit = (e) => {
@@ -101,8 +151,23 @@ function LearningHistory() {
 
   const handleRefresh = () => {
     setLoading(true);
+    setLearningLoading(true);
     setRefreshCount((c) => c + 1);
   };
+
+  // Behavioral self-improvement derived values
+  const behaviorStats = learningHistory?.statistics || {};
+  const activeGuidelines = Array.isArray(learningHistory?.active_guidance)
+    ? learningHistory.active_guidance
+    : [];
+  const proposals = Array.isArray(learningHistory?.proposals)
+    ? [...learningHistory.proposals].reverse()
+    : [];
+  const filteredProposals = proposals.filter((p) => {
+    if (proposalFilter === "accepted") return p.status === "accepted";
+    if (proposalFilter === "rejected") return p.status === "rejected";
+    return true;
+  });
 
   // ─── Date Parsing & Formatting ────────────────────────────────────────────
   const parseDate = (isoString) => {
@@ -305,6 +370,251 @@ function LearningHistory() {
         </div>
       )}
 
+      {/* Section Mode Toggle: Memory Learning vs Behavioral Self-Improvement */}
+      <div className="flex flex-wrap items-center gap-2 mb-6 sm:mb-8 border-b border-slate-800 pb-4">
+        <button
+          type="button"
+          onClick={() => setActiveTab("memory")}
+          className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${
+            activeTab === "memory"
+              ? "bg-teal-600 text-white border-teal-500 shadow-sm"
+              : "bg-slate-900 text-slate-400 border-slate-800 hover:text-white hover:bg-slate-800"
+          }`}
+        >
+          Memory Learning ({totalAcquired})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("behavioral")}
+          className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${
+            activeTab === "behavioral"
+              ? "bg-teal-600 text-white border-teal-500 shadow-sm"
+              : "bg-slate-900 text-slate-400 border-slate-800 hover:text-white hover:bg-slate-800"
+          }`}
+        >
+          Behavioral Self-Improvement ({proposals.length})
+        </button>
+      </div>
+
+      {activeTab === "behavioral" ? (
+        <div className="space-y-6 sm:space-y-8">
+          {/* Explanatory banner distinguishing Memory Learning vs Behavioral Improvement */}
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="text-xs sm:text-sm text-slate-300 space-y-1">
+              <p className="font-semibold text-white">
+                Feedback-Driven Behavioral Optimization
+              </p>
+              <p className="text-slate-400">
+                Unlike personal memories (which store facts about you), behavioral guidelines are proposed from negative feedback and accepted only after passing independent validation without regressions.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleRunOptimization}
+              disabled={optimizing || learningLoading}
+              className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors shrink-0 self-start sm:self-auto"
+            >
+              {optimizing ? "Optimizing..." : "Run Self-Learning Optimization"}
+            </button>
+          </div>
+
+          {optimizeMessage && (
+            <div className="rounded-xl border border-teal-500/30 bg-teal-950/30 px-4 py-3 text-xs sm:text-sm text-teal-200 flex items-center justify-between gap-3">
+              <span>{optimizeMessage}</span>
+              <button
+                type="button"
+                onClick={() => setOptimizeMessage(null)}
+                className="text-teal-400 hover:text-teal-200 text-xs"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {learningError && (
+            <div className="rounded-xl border border-rose-800/60 bg-rose-950/40 px-4 py-3 text-xs sm:text-sm text-rose-200">
+              <span className="font-semibold text-rose-300">Error:</span> {learningError}
+            </div>
+          )}
+
+          {/* Feedback & Proposal Statistics Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Feedback Collected</p>
+              <h2 className="text-3xl font-bold mt-2 text-white">
+                {learningLoading ? "..." : behaviorStats.total_feedback ?? 0}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                +{behaviorStats.positive_feedback ?? 0} positive / -{behaviorStats.negative_feedback ?? 0} negative
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Total Proposals</p>
+              <h2 className="text-3xl font-bold mt-2 text-indigo-400">
+                {learningLoading ? "..." : behaviorStats.total_proposals ?? 0}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                Acceptance rate: {behaviorStats.acceptance_rate ?? 0}%
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Accepted Rules</p>
+              <h2 className="text-3xl font-bold mt-2 text-emerald-400">
+                {learningLoading ? "..." : behaviorStats.accepted_proposals ?? 0}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Active in future prompts</p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Rejected Rules</p>
+              <h2 className="text-3xl font-bold mt-2 text-rose-400">
+                {learningLoading ? "..." : behaviorStats.rejected_proposals ?? 0}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Blocked from prompt injection</p>
+            </div>
+          </div>
+
+          {/* Active Behavioral Guidelines */}
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
+            <h2 className="text-lg font-semibold mb-1">Active Behavioral Guidelines</h2>
+            <p className="text-xs text-slate-400 mb-4">
+              Only validated proposals that passed regression checks are included below.
+            </p>
+            {learningLoading ? (
+              <div className="h-16 bg-slate-800/50 rounded-lg animate-pulse" />
+            ) : activeGuidelines.length === 0 ? (
+              <div className="rounded-lg bg-slate-800/40 border border-dashed border-slate-700 p-6 text-center text-xs sm:text-sm text-slate-400">
+                No active behavioral guidelines yet. Negative feedback followed by validation will populate accepted rules here.
+              </div>
+            ) : (
+              <ul className="space-y-2.5">
+                {activeGuidelines.map((rule, i) => (
+                  <li
+                    key={i}
+                    className="rounded-lg bg-slate-800/70 border border-emerald-500/30 p-3.5 text-sm text-slate-100 flex items-start gap-2.5"
+                  >
+                    <span className="mt-1.5 h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+                    <span>{rule}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {/* Proposals & Validation Timeline */}
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+              <div>
+                <h2 className="text-xl font-semibold">Improvement Proposals Audit Log</h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Chronological history of accepted and rejected improvement proposals with validation evidence
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: "all", label: `All (${proposals.length})` },
+                  { id: "accepted", label: `Accepted (${behaviorStats.accepted_proposals ?? 0})` },
+                  { id: "rejected", label: `Rejected (${behaviorStats.rejected_proposals ?? 0})` },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setProposalFilter(f.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                      proposalFilter === f.id
+                        ? "bg-teal-600 text-white border-teal-500 shadow-sm"
+                        : "bg-slate-800 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700/60"
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {learningLoading ? (
+              <div className="h-24 bg-slate-800/50 rounded-lg animate-pulse" />
+            ) : filteredProposals.length === 0 ? (
+              <div className="rounded-lg bg-slate-800/40 border border-dashed border-slate-700 p-8 text-center text-sm text-slate-400">
+                No improvement proposals recorded under this filter yet.
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {filteredProposals.map((p) => {
+                  const val = p.validation_results || {};
+                  const isAccepted = p.status === "accepted";
+                  return (
+                    <div
+                      key={p.proposal_id}
+                      className={`rounded-xl bg-slate-800/70 border p-4 sm:p-5 space-y-3 ${
+                        isAccepted ? "border-emerald-500/30" : "border-rose-500/30"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`text-xs px-2.5 py-0.5 rounded-full font-semibold border capitalize ${
+                              isAccepted
+                                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                : "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                            }`}
+                          >
+                            {p.status}
+                          </span>
+                          <span className="text-xs text-slate-400 font-mono">
+                            Feedback refs: {(p.feedback_ids || []).length}
+                          </span>
+                        </div>
+                        <span className="text-xs text-slate-400">
+                          {formatDate(parseDate(p.timestamp))}
+                        </span>
+                      </div>
+
+                      <div>
+                        <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                          Proposed Rule
+                        </p>
+                        <p className="text-sm sm:text-base font-medium text-white mt-0.5">
+                          {p.proposed_rule}
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                        <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-800">
+                          <p className="text-slate-400 font-semibold mb-1">Diagnosed Weakness</p>
+                          <p className="text-slate-200">{p.target_weakness}</p>
+                        </div>
+                        <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-800">
+                          <p className="text-slate-400 font-semibold mb-1">Validation Metrics</p>
+                          <p className="text-slate-200">
+                            Baseline: <span className="font-semibold">{val.baseline_score ?? "—"}%</span> | Candidate:{" "}
+                            <span className="font-semibold">{val.candidate_score ?? "—"}%</span> | Delta:{" "}
+                            <span className={val.improvement > 0 ? "text-emerald-400 font-semibold" : "text-rose-400 font-semibold"}>
+                              {typeof val.improvement === "number" ? `${val.improvement >= 0 ? "+" : ""}${val.improvement} pp` : "—"}
+                            </span>
+                          </p>
+                          <p className="text-slate-400 mt-1">
+                            Passed {val.passed_cases ?? 0} / {val.total_cases ?? 0} independent cases
+                          </p>
+                        </div>
+                      </div>
+
+                      {p.rejection_reason && (
+                        <div className="rounded-lg bg-rose-950/30 border border-rose-800/40 px-3 py-2 text-xs text-rose-300">
+                          <span className="font-semibold">Rejection Reason:</span> {p.rejection_reason}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
       {/* Learning Statistics Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6 mb-8">
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
@@ -501,6 +811,8 @@ function LearningHistory() {
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }
