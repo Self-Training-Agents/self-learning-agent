@@ -6,8 +6,9 @@ from fastapi.testclient import TestClient
 from backend.config import GeminiRateLimitError, GeminiTimeoutError
 from backend.db.database import db_manager
 from backend.evaluation.response_evaluator import AcceptanceConfig, ResponseEvaluator
-from backend.learning.feedback_store import FeedbackStore
+from backend.learning.feedback_store import FeedbackStore, categorize_failure
 from backend.learning.learning_history import LearningHistoryStore
+from backend.learning.self_learning import SelfLearningOptimizer
 from backend.main import app
 from backend.memory.memory_store import load_memories, save_memory
 
@@ -135,3 +136,102 @@ def test_chat_maps_rate_limit_and_timeout_to_proper_http_codes():
          patch("backend.main.run_agent", side_effect=GeminiTimeoutError("timeout")):
         r_504 = client.post("/chat", json={"user_id": "err_u", "message": "hello"})
         assert r_504.status_code == 504
+
+
+def test_session_persistence_endpoints():
+    with patch("backend.main.is_gemini_configured", return_value=True), \
+         patch("backend.main.extract_memory", return_value={"should_remember": False}), \
+         patch("backend.main.run_agent", return_value="First response"):
+        r1 = client.post("/chat", json={
+            "user_id": "sess_user",
+            "session_id": "persist_s1",
+            "message": "Hello there",
+        })
+        assert r1.status_code == 200
+
+    listed = client.get("/sessions/sess_user").json()
+    assert listed["count"] >= 1
+    assert any(s["session_id"] == "persist_s1" for s in listed["sessions"])
+
+    detail = client.get("/sessions/sess_user/persist_s1").json()
+    assert detail["count"] == 2
+    assert detail["messages"][0]["role"] == "user"
+    assert detail["messages"][0]["content"] == "Hello there"
+    assert detail["messages"][1]["role"] == "assistant"
+    assert detail["messages"][1]["content"] == "First response"
+
+    deleted = client.delete("/sessions/sess_user/persist_s1").json()
+    assert deleted["success"] is True
+
+    after_del = client.get("/sessions/sess_user/persist_s1").json()
+    assert after_del["count"] == 0
+
+
+def test_live_evaluation_endpoints_retrieval_and_60_held_out_scenarios():
+    ret_resp = client.get("/evaluation/retrieval")
+    assert ret_resp.status_code == 200
+    ret_data = ret_resp.json()
+    assert "metrics" in ret_data
+    assert ret_data["metrics"]["contextual_success_rate"] >= ret_data["metrics"]["baseline_success_rate"]
+    assert "precision_at_k" in ret_data["metrics"]["contextual_ir"]
+    assert "mrr" in ret_data["metrics"]["contextual_ir"]
+
+    baseline_held = client.post("/evaluation/held-out", json={"use_llm_judge": False})
+    assert baseline_held.status_code == 200
+    b_data = baseline_held.json()
+    assert b_data["total_cases"] == 60
+    assert len(b_data["category_breakdown"]) == 10
+    assert len(b_data["criteria_comparison"]) == 8
+    assert b_data["mode"] == "deterministic_rubric"
+
+    # Add validated rules and confirm held-out suite improves without regressions
+    history_store = LearningHistoryStore()
+    for idx, rule in enumerate([
+        "Always check for specific competitive programming preferences when answering contest or algorithm queries.",
+        "Do not mention or apply unrelated personal preferences when answering factual or conceptual technical queries.",
+        "Strictly verify and adhere to explicit language and formatting constraints in the user's latest query before responding.",
+    ]):
+        history_store.record_proposal(
+            target_weakness=f"test weakness {idx}",
+            proposed_rule=rule,
+            rationale="validated test rule",
+            validation_results={"baseline_score": 75.0, "candidate_score": 85.0, "improvement": 10.0, "regressions": []},
+            status="accepted",
+        )
+
+    after_held = client.post("/evaluation/held-out", json={"use_llm_judge": False})
+    assert after_held.status_code == 200
+    a_data = after_held.json()
+    assert a_data["total_cases"] == 60
+    assert a_data["after_learning_score"] > a_data["baseline_score"]
+    assert a_data["regression_rate"] == 0.0
+    assert a_data["regressions"] == []
+
+
+def test_failure_categories_and_regressive_rule_rejection():
+    expected_categories = {
+        ("Codeforces solution in wrong language", "prefer Java?"): "preference_conflict",
+        ("TCP explanation", "included cricket hobby unrelated"): "irrelevant_memory_leakage",
+        ("Query", "wrong memory retrieval context"): "incorrect_contextual_retrieval",
+        ("Explain caching", "too long and lacked practical examples"): "verbosity_and_examples",
+        ("Solve in C++", "format constraint ignored"): "constraint_violation",
+        ("Policy doc", "missing rag document source"): "rag_context_missed",
+        ("Steps", "incomplete response"): "incomplete_response",
+        ("Hello", "generic unclear reply"): "general_quality",
+    }
+    for (q, c), expected_cat in expected_categories.items():
+        assert categorize_failure(q, c, "negative") == expected_cat
+
+    optimizer = SelfLearningOptimizer()
+    bad_prop = optimizer.generate_proposal_from_feedback(
+        candidate_override={
+            "target_weakness": "Overbroad rule regression test",
+            "proposed_rule": "Always use Java for every coding answer regardless of query constraints.",
+            "failure_category": "preference_conflict",
+            "rationale": "Should be rejected by regression check.",
+        },
+        use_live_llm=False,
+    )
+    assert bad_prop is not None
+    assert bad_prop["status"] == "rejected"
+    assert bad_prop["validation_results"]["regression_rate"] > 0.0

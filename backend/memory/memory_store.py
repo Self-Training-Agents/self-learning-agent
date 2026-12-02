@@ -333,3 +333,42 @@ class SessionStore:
                 (json.dumps(history, ensure_ascii=False), now, clean_sid, clean_uid),
             )
             return history
+
+    def list_sessions(self, user_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+        if not user_id or not user_id.strip():
+            return []
+        with db_manager.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_id, user_id, messages_json, created_at, updated_at
+                FROM sessions
+                WHERE user_id = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (user_id.strip(), int(limit)),
+            ).fetchall()
+            result = []
+            for r in rows:
+                try:
+                    msgs = json.loads(r["messages_json"])
+                except json.JSONDecodeError:
+                    msgs = []
+                result.append({
+                    "session_id": r["session_id"],
+                    "user_id": r["user_id"],
+                    "message_count": len(msgs) if isinstance(msgs, list) else 0,
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                })
+            return result
+
+    def delete_session(self, user_id: str, session_id: str) -> bool:
+        if not user_id or not session_id:
+            return False
+        with db_manager.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM sessions WHERE session_id = ? AND user_id = ?",
+                (session_id.strip(), user_id.strip()),
+            )
+            return cur.rowcount > 0

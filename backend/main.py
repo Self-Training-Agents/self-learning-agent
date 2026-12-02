@@ -676,3 +676,148 @@ def get_learning_history(
         "rejected_rules": rejected_rules,
         "proposals": proposals,
     }
+
+
+# ─── Session Persistence Endpoints ────────────────────────────────────────────
+
+@app.get("/sessions/{user_id}")
+def list_user_sessions(
+    user_id: str,
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    """List persisted conversation sessions for a user."""
+    try:
+        clean_uid = _validate_identifier(user_id, "user_id")
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    sessions_list = session_store.list_sessions(clean_uid, limit=limit)
+    return {
+        "user_id": clean_uid,
+        "count": len(sessions_list),
+        "sessions": sessions_list,
+    }
+
+
+@app.get("/sessions/{user_id}/{session_id}")
+def get_session_messages(user_id: str, session_id: str):
+    """Retrieve persisted conversation messages for a specific user session."""
+    try:
+        clean_uid = _validate_identifier(user_id, "user_id")
+        clean_sid = _validate_identifier(session_id, "session_id")
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    msgs = session_store.get_messages(clean_uid, clean_sid)
+    return {
+        "user_id": clean_uid,
+        "session_id": clean_sid,
+        "count": len(msgs),
+        "messages": msgs,
+    }
+
+
+@app.delete("/sessions/{user_id}/{session_id}", dependencies=[Depends(verify_api_auth)])
+def remove_session(user_id: str, session_id: str):
+    """Delete a persisted conversation session."""
+    try:
+        clean_uid = _validate_identifier(user_id, "user_id")
+        clean_sid = _validate_identifier(session_id, "session_id")
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    deleted = session_store.delete_session(clean_uid, clean_sid)
+    return {"success": deleted, "user_id": clean_uid, "session_id": clean_sid}
+
+
+# ─── Live Evaluation Endpoints ────────────────────────────────────────────────
+
+@app.get("/evaluation/retrieval")
+def run_live_retrieval_evaluation():
+    """
+    Execute live baseline vs. contextual memory retrieval evaluation over
+    evaluations/scenarios.json in an isolated temporary store and return
+    accuracy plus Precision@3, Recall@3, MRR, and Hit Rate.
+    """
+    import json
+    import tempfile
+    from backend.evaluation.metrics import evaluate_retrieval
+    from backend.retrieval.baseline_retrieval import search_memories_baseline
+    from backend.retrieval.contextual_retrieval import detect_context, keyword_matches, CONTEXT_MAP, meaningful_words
+
+    scenarios = optimizer.evaluator.load_scenarios()
+    if not scenarios:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Evaluation scenarios file not found.")
+
+    tmp_fd, tmp_mem = tempfile.mkstemp(prefix="live_ret_", suffix=".json")
+    os.close(tmp_fd)
+    results = []
+    try:
+        for sc in scenarios:
+            uid_b = f"live_b_{sc['id']}"
+            uid_c = f"live_c_{sc['id']}"
+            for mem in sc.get("memories", []):
+                save_memory(uid_b, mem, file_path=tmp_mem)
+                save_memory(uid_c, mem, file_path=tmp_mem)
+
+            with open(tmp_mem, "r", encoding="utf-8") as f:
+                mem_data = json.load(f)
+
+            # Isolated baseline search
+            q_words_raw = set(sc["query"].lower().split())
+            b_scored = []
+            for m in mem_data.get(uid_b, []):
+                overlap = len(q_words_raw & set(m.get("content", "").lower().split()))
+                if overlap > 0:
+                    b_scored.append((overlap, m))
+            b_scored.sort(key=lambda x: x[0], reverse=True)
+            baseline_res = [m for _, m in b_scored[:5]]
+
+            # Isolated contextual search
+            contextual_res = optimizer.response_evaluator._retrieve_isolated(uid_c, sc["query"], tmp_mem)
+
+            results.append({
+                "id": sc["id"],
+                "description": sc.get("description", ""),
+                "query": sc["query"],
+                "expected_memory": sc.get("expected_memory"),
+                "baseline": baseline_res,
+                "contextual": contextual_res,
+            })
+    finally:
+        if os.path.exists(tmp_mem):
+            try:
+                os.remove(tmp_mem)
+            except OSError:
+                pass
+
+    metrics = evaluate_retrieval(results)
+    return {
+        "metrics": metrics,
+        "results": results,
+    }
+
+
+@app.post("/evaluation/held-out")
+def run_held_out_evaluation(use_live_llm: Optional[bool] = None):
+    """
+    Evaluate current active learned guidelines against baseline (no guidance)
+    on the independent held-out scenario suite (evaluations/held_out_scenarios.json).
+    """
+    import json
+    held_out_path = "evaluations/held_out_scenarios.json"
+    if not os.path.exists(held_out_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Held-out scenarios dataset not found.")
+
+    with open(held_out_path, "r", encoding="utf-8") as f:
+        scenarios = json.load(f)
+
+    active_rules = learning_history_store.get_active_guidance()
+    report = optimizer.response_evaluator.evaluate_held_out_suite(
+        scenarios=scenarios,
+        active_rules=active_rules,
+        use_live_llm=use_live_llm,
+    )
+    report["active_guidance_count"] = len(active_rules)
+    report["active_guidance"] = active_rules
+    return report

@@ -58,6 +58,11 @@ function Evaluation() {
   const [learningEval, setLearningEval] = useState(null);
   const [learningEvalLoading, setLearningEvalLoading] = useState(true);
   const [learningEvalError, setLearningEvalError] = useState(null);
+  const [retrievalEval, setRetrievalEval] = useState(null);
+  const [retrievalEvalError, setRetrievalEvalError] = useState(null);
+  const [heldOutEval, setHeldOutEval] = useState(null);
+  const [heldOutLoading, setHeldOutLoading] = useState(false);
+  const [heldOutError, setHeldOutError] = useState(null);
   const [optimizing, setOptimizing] = useState(false);
   const [optimizeStatusMsg, setOptimizeStatusMsg] = useState(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
@@ -73,6 +78,8 @@ function Evaluation() {
       let errMessage = null;
       let learningData = null;
       let learnErr = null;
+      let retrievalData = null;
+      let retrievalErr = null;
 
       try {
         const healthRes = await fetch("http://127.0.0.1:8000/health");
@@ -85,9 +92,10 @@ function Evaluation() {
 
       if (backendOnline) {
         const userParam = encodeURIComponent("demo_user");
-        const [memResult, learnResult] = await Promise.allSettled([
+        const [memResult, learnResult, retResult] = await Promise.allSettled([
           fetch(`http://127.0.0.1:8000/memories/${userParam}`),
           fetch("http://127.0.0.1:8000/learning/history"),
+          fetch("http://127.0.0.1:8000/evaluation/retrieval"),
         ]);
 
         if (memResult.status === "fulfilled" && memResult.value.ok) {
@@ -110,10 +118,21 @@ function Evaluation() {
         } else {
           learnErr = "Failed to load learning validation history.";
         }
+
+        if (retResult.status === "fulfilled" && retResult.value.ok) {
+          try {
+            retrievalData = await retResult.value.json();
+          } catch {
+            retrievalErr = "Failed to parse live retrieval IR metrics.";
+          }
+        } else {
+          retrievalErr = "Failed to load live retrieval IR metrics.";
+        }
       } else {
         errMessage =
           "Cannot connect to backend at http://127.0.0.1:8000. Server is currently offline.";
         learnErr = "Learning validation unavailable while backend is offline.";
+        retrievalErr = "Live retrieval IR metrics unavailable while backend is offline.";
       }
 
       if (!ignore) {
@@ -125,6 +144,8 @@ function Evaluation() {
         });
         setLearningEval(learningData);
         setLearningEvalError(learnErr);
+        setRetrievalEval(retrievalData);
+        setRetrievalEvalError(retrievalErr);
         setLearningEvalLoading(false);
         setLoadingDiag(false);
       }
@@ -163,6 +184,27 @@ function Evaluation() {
       setLearningEvalError(err.message || "Failed to execute learning optimization.");
     } finally {
       setOptimizing(false);
+    }
+  };
+
+  const handleRunHeldOutEvaluation = async () => {
+    setHeldOutLoading(true);
+    setHeldOutError(null);
+    try {
+      const res = await fetch("http://127.0.0.1:8000/evaluation/held-out", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ use_llm_judge: false }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.detail || `Held-out evaluation failed (${res.status})`);
+      }
+      setHeldOutEval(data);
+    } catch (err) {
+      setHeldOutError(err.message || "Failed to execute held-out evaluation suite.");
+    } finally {
+      setHeldOutLoading(false);
     }
   };
 
@@ -295,6 +337,67 @@ function Evaluation() {
             </p>
           </div>
         </div>
+
+        {/* Live Retrieval IR Metrics (from GET /evaluation/retrieval) */}
+        {retrievalEval?.metrics ? (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm sm:text-base font-semibold text-slate-100">
+                  Live Retrieval IR Metrics (Top-{retrievalEval.metrics.contextual_ir?.k ?? 3})
+                </h3>
+                <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                  Live Backend Evaluation
+                </span>
+              </div>
+              <span className="text-xs text-slate-400 font-mono">
+                Success: {retrievalEval.metrics.baseline_success_rate}% base →{" "}
+                <span className="text-emerald-400 font-semibold">
+                  {retrievalEval.metrics.contextual_success_rate}% contextual
+                </span>
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              {[
+                {
+                  label: "Precision@3",
+                  base: retrievalEval.metrics.baseline_ir?.precision_at_k,
+                  ctx: retrievalEval.metrics.contextual_ir?.precision_at_k,
+                },
+                {
+                  label: "Recall@3",
+                  base: retrievalEval.metrics.baseline_ir?.recall_at_k,
+                  ctx: retrievalEval.metrics.contextual_ir?.recall_at_k,
+                },
+                {
+                  label: "MRR",
+                  base: retrievalEval.metrics.baseline_ir?.mrr,
+                  ctx: retrievalEval.metrics.contextual_ir?.mrr,
+                },
+                {
+                  label: "Hit Rate",
+                  base: retrievalEval.metrics.baseline_ir?.hit_rate,
+                  ctx: retrievalEval.metrics.contextual_ir?.hit_rate,
+                },
+              ].map((m) => (
+                <div
+                  key={m.label}
+                  className="rounded-lg bg-slate-800/60 border border-slate-700/60 p-3"
+                >
+                  <p className="text-slate-400 font-medium">{m.label}</p>
+                  <p className="text-base font-bold text-teal-400 mt-1">
+                    {typeof m.ctx === "number" ? m.ctx.toFixed(3) : "—"}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Baseline: {typeof m.base === "number" ? m.base.toFixed(3) : "—"}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : retrievalEvalError ? (
+          <p className="text-xs text-slate-500">{retrievalEvalError}</p>
+        ) : null}
       </section>
 
       {/* ─── 2. Interactive Benchmark Scenario Explorer ─────────────────────── */}
@@ -610,15 +713,99 @@ function Evaluation() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleTriggerOptimization}
-            disabled={optimizing || learningEvalLoading}
-            className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors self-start sm:self-auto shrink-0"
-          >
-            {optimizing ? "Validating..." : "Run Optimization & Validation"}
-          </button>
+          <div className="flex flex-wrap gap-2 self-start sm:self-auto shrink-0">
+            <button
+              type="button"
+              onClick={handleTriggerOptimization}
+              disabled={optimizing || learningEvalLoading}
+              className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors"
+            >
+              {optimizing ? "Validating..." : "Run Optimization & Validation"}
+            </button>
+            <button
+              type="button"
+              onClick={handleRunHeldOutEvaluation}
+              disabled={heldOutLoading || diagnostics.backend !== "online"}
+              className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors"
+            >
+              {heldOutLoading ? "Running 60 Cases..." : "Run Held-Out Suite (60)"}
+            </button>
+          </div>
         </div>
+
+        {heldOutError && (
+          <div className="rounded-lg bg-rose-950/30 border border-rose-800/40 px-3.5 py-2.5 text-xs text-rose-300">
+            {heldOutError}
+          </div>
+        )}
+
+        {heldOutEval && (
+          <div className="rounded-xl bg-slate-800/60 border border-indigo-500/30 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm sm:text-base font-semibold text-white">
+                  Live Held-Out Suite Results ({heldOutEval.total_cases} Scenarios)
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Mode: <span className="font-mono text-indigo-300">{heldOutEval.mode}</span> ·
+                  Active Guidelines: {heldOutEval.active_guidance_count ?? 0} ·
+                  Regression Rate:{" "}
+                  <span className="font-semibold text-slate-200">
+                    {((heldOutEval.regression_rate ?? 0) * 100).toFixed(1)}%
+                  </span>
+                </p>
+              </div>
+              <div className="text-xs font-mono bg-slate-900/70 border border-slate-700 px-3 py-1.5 rounded-lg">
+                Baseline {heldOutEval.baseline_score}% → After{" "}
+                <span className="text-emerald-400 font-bold">{heldOutEval.after_learning_score}%</span>{" "}
+                ({heldOutEval.improvement >= 0 ? "+" : ""}
+                {heldOutEval.improvement} pp)
+              </div>
+            </div>
+
+            {Array.isArray(heldOutEval.criteria_comparison) && heldOutEval.criteria_comparison.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-700 text-slate-400">
+                      <th className="py-1.5 pr-4 font-semibold">Criterion</th>
+                      <th className="py-1.5 pr-4 font-semibold">Baseline</th>
+                      <th className="py-1.5 pr-4 font-semibold">After Learning</th>
+                      <th className="py-1.5 font-semibold">Difference</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    {heldOutEval.criteria_comparison.map((row) => (
+                      <tr key={row.metric}>
+                        <td className="py-1.5 pr-4 text-slate-200 capitalize">
+                          {row.metric.replace(/_/g, " ")}
+                        </td>
+                        <td className="py-1.5 pr-4 font-mono text-slate-400">
+                          {row.baseline}
+                        </td>
+                        <td className="py-1.5 pr-4 font-mono text-teal-300 font-semibold">
+                          {row.after_learning}
+                        </td>
+                        <td
+                          className={`py-1.5 font-mono font-semibold ${
+                            row.difference > 0
+                              ? "text-emerald-400"
+                              : row.difference < 0
+                              ? "text-rose-400"
+                              : "text-slate-400"
+                          }`}
+                        >
+                          {row.difference >= 0 ? "+" : ""}
+                          {row.difference}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         {optimizeStatusMsg && (
           <div className="rounded-lg bg-teal-950/30 border border-teal-500/30 px-3.5 py-2.5 text-xs text-teal-200">
@@ -719,6 +906,8 @@ function Evaluation() {
                               className={`px-2 py-0.5 rounded-full font-semibold border capitalize ${
                                 accepted
                                   ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                  : p.status === "inconclusive"
+                                  ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
                                   : "bg-rose-500/15 text-rose-300 border-rose-500/30"
                               }`}
                             >

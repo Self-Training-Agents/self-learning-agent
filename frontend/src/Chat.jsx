@@ -242,12 +242,25 @@ function generateSessionId() {
   return `session_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 }
 
+function getInitialSessionId() {
+  try {
+    const saved = localStorage.getItem("agent_active_session_id");
+    if (saved && saved.trim()) return saved.trim();
+    const fresh = generateSessionId();
+    localStorage.setItem("agent_active_session_id", fresh);
+    return fresh;
+  } catch {
+    return generateSessionId();
+  }
+}
+
 function Chat() {
-  const [sessionId, setSessionId] = useState(generateSessionId);
+  const [sessionId, setSessionId] = useState(getInitialSessionId);
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [expandedContextMap, setExpandedContextMap] = useState({});
 
   const [copiedIndex, setCopiedIndex] = useState(null);
   const [copyErrorIndex, setCopyErrorIndex] = useState(null);
@@ -271,6 +284,39 @@ function Chat() {
   useEffect(() => {
     scrollToBottom();
   }, [messages, loading]);
+
+  useEffect(() => {
+    let ignore = false;
+    async function loadPersistedSession() {
+      try {
+        const res = await fetch(
+          `http://127.0.0.1:8000/sessions/demo_user/${encodeURIComponent(sessionId)}`
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!ignore && Array.isArray(data.messages) && data.messages.length > 0) {
+          setMessages((prev) =>
+            prev.length === 0
+              ? data.messages.map((m) => ({
+                  role: m.role,
+                  content: m.content,
+                  feedbackSubmitted: false,
+                  memoriesUsed: [],
+                  ragChunksUsed: [],
+                  appliedGuidance: [],
+                }))
+              : prev
+          );
+        }
+      } catch {
+        // Backend offline; keep clean empty state
+      }
+    }
+    loadPersistedSession();
+    return () => {
+      ignore = true;
+    };
+  }, [sessionId]);
 
   useEffect(() => {
     return () => {
@@ -378,14 +424,21 @@ function Chat() {
     if (copyTimeoutRef.current) {
       clearTimeout(copyTimeoutRef.current);
     }
+    const nextSession = generateSessionId();
+    try {
+      localStorage.setItem("agent_active_session_id", nextSession);
+    } catch {
+      // Ignore storage failures
+    }
     setMessages([]);
-    setSessionId(generateSessionId());
+    setExpandedContextMap({});
+    setSessionId(nextSession);
     setCopiedIndex(null);
     setCopyErrorIndex(null);
     setError(null);
     setLoading(false);
     setShowClearModal(false);
-    showToast("Conversation cleared", "info");
+    showToast("Started a new conversation session", "info");
   };
 
   const handleCopy = async (index, textToCopy) => {
@@ -755,6 +808,94 @@ function Chat() {
                         {msg.content}
                       </div>
                     )}
+
+                    {/* Applied Memories, Guidelines & RAG Visibility */}
+                    {msg.role === "assistant" &&
+                      ((msg.memoriesUsed && msg.memoriesUsed.length > 0) ||
+                        (msg.appliedGuidance && msg.appliedGuidance.length > 0) ||
+                        (msg.ragChunksUsed && msg.ragChunksUsed.length > 0)) && (
+                        <div className="mt-3 pt-2 border-t border-slate-700/40 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {msg.memoriesUsed?.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedContextMap((prev) => ({
+                                    ...prev,
+                                    [index]: !prev[index],
+                                  }))
+                                }
+                                className="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 hover:bg-purple-500/25 transition-colors"
+                              >
+                                Memories Applied ({msg.memoriesUsed.length})
+                              </button>
+                            )}
+                            {msg.appliedGuidance?.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedContextMap((prev) => ({
+                                    ...prev,
+                                    [index]: !prev[index],
+                                  }))
+                                }
+                                className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 transition-colors"
+                              >
+                                Learned Guidelines ({msg.appliedGuidance.length})
+                              </button>
+                            )}
+                            {msg.ragChunksUsed?.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedContextMap((prev) => ({
+                                    ...prev,
+                                    [index]: !prev[index],
+                                  }))
+                                }
+                                className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 transition-colors"
+                              >
+                                RAG Context ({msg.ragChunksUsed.length})
+                              </button>
+                            )}
+                          </div>
+
+                          {expandedContextMap[index] && (
+                            <div className="mt-2 rounded-lg bg-slate-900/70 border border-slate-700/60 p-2.5 space-y-2 text-xs text-slate-300">
+                              {msg.memoriesUsed?.length > 0 && (
+                                <div>
+                                  <p className="font-semibold text-purple-300 mb-0.5">Applied Memories:</p>
+                                  <ul className="list-disc list-inside space-y-0.5 text-slate-300">
+                                    {msg.memoriesUsed.map((m, mi) => (
+                                      <li key={mi}>{m}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {msg.appliedGuidance?.length > 0 && (
+                                <div>
+                                  <p className="font-semibold text-emerald-300 mb-0.5">Applied Behavioral Guidelines:</p>
+                                  <ul className="list-disc list-inside space-y-0.5 text-slate-300">
+                                    {msg.appliedGuidance.map((g, gi) => (
+                                      <li key={gi}>{g}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {msg.ragChunksUsed?.length > 0 && (
+                                <div>
+                                  <p className="font-semibold text-cyan-300 mb-0.5">Retrieved RAG Snippets:</p>
+                                  <ul className="list-disc list-inside space-y-0.5 text-slate-400">
+                                    {msg.ragChunksUsed.map((r, ri) => (
+                                      <li key={ri}>{r}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                 {/* Actions for assistant responses */}
                 {msg.role === "assistant" && (

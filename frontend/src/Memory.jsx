@@ -20,6 +20,7 @@ function Memory() {
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [refreshCount, setRefreshCount] = useState(0);
   const [fetchedAt, setFetchedAt] = useState(() => Date.now());
+  const [deletingId, setDeletingId] = useState(null);
 
   useEffect(() => {
     let ignore = false;
@@ -97,6 +98,33 @@ function Memory() {
   const handleRefresh = () => {
     setLoading(true);
     setRefreshCount((c) => c + 1);
+  };
+
+  const handleDeleteMemory = async (mem) => {
+    if (!mem?.id || deletingId !== null) return;
+    setDeletingId(mem.id);
+    setError(null);
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:8000/memories/${encodeURIComponent(userId.trim())}/${mem.id}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok) {
+        let detail = `Failed to delete memory (${res.status})`;
+        try {
+          const errData = await res.json();
+          if (errData?.detail) detail = errData.detail;
+        } catch {
+          // Ignore parse error
+        }
+        throw new Error(detail);
+      }
+      setMemories((prev) => prev.filter((item) => item.id !== mem.id));
+    } catch (err) {
+      setError(err.message || "Failed to delete memory.");
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const formatDate = (isoString) => {
@@ -452,20 +480,35 @@ function Memory() {
                   className="rounded-xl bg-slate-800/80 border border-slate-700/60 p-5 flex flex-col justify-between hover:border-slate-600 transition-all shadow-sm"
                 >
                   <div>
-                    {/* Top Badges Row */}
-                    <div className="flex flex-wrap items-center gap-2 mb-3">
-                      <span
-                        className={`text-xs px-2.5 py-0.5 rounded-full font-medium border capitalize ${getTypeBadgeStyle(
-                          mem.type
-                        )}`}
-                      >
-                        {mem.type ? mem.type.replace(/_/g, " ") : "Context"}
-                      </span>
-
-                      {mem.scope && (
-                        <span className="text-xs px-2.5 py-0.5 rounded-full font-medium bg-slate-700/60 text-slate-300 border border-slate-600/60">
-                          {mem.scope}
+                    {/* Top Badges Row & Delete Button */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`text-xs px-2.5 py-0.5 rounded-full font-medium border capitalize ${getTypeBadgeStyle(
+                            mem.type
+                          )}`}
+                        >
+                          {mem.type ? mem.type.replace(/_/g, " ") : "Context"}
                         </span>
+
+                        {mem.scope && (
+                          <span className="text-xs px-2.5 py-0.5 rounded-full font-medium bg-slate-700/60 text-slate-300 border border-slate-600/60">
+                            {mem.scope}
+                          </span>
+                        )}
+                      </div>
+
+                      {mem.id && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteMemory(mem)}
+                          disabled={deletingId === mem.id}
+                          title="Delete memory"
+                          aria-label="Delete memory"
+                          className="text-xs px-2 py-1 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 border border-transparent hover:border-rose-500/30 transition-colors disabled:opacity-50"
+                        >
+                          {deletingId === mem.id ? "Deleting..." : "Delete"}
+                        </button>
                       )}
                     </div>
 
