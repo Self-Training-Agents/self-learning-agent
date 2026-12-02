@@ -308,6 +308,7 @@ class SelfLearningOptimizer:
             "candidate_score": validation["candidate_score"],
             "improvement": validation["improvement"],
             "score_stddev": validation.get("score_stddev", 0.0),
+            "regression_rate": validation.get("regression_rate", 0.0),
             "total_cases": validation["total_cases"],
             "passed_cases": validation["passed_cases"],
             "failed_cases": validation["failed_cases"],
@@ -416,6 +417,20 @@ class SelfLearningOptimizer:
                 "Keep explanations concise and include practical examples when answering technical or conceptual questions.",
                 "Derived from clustered negative feedback that responses were unnecessarily long or lacked practical examples.",
                 "verbosity_and_examples",
+            )
+        if top_category == "incorrect_contextual_retrieval":
+            return (
+                "Agent retrieved or relied on poorly scoped memories instead of matching contextual domain preferences.",
+                "Prioritize memories whose specific scope matches the active query domain and multi-turn context.",
+                "Derived from clustered negative feedback on contextual retrieval mismatches.",
+                "incorrect_contextual_retrieval",
+            )
+        if top_category == "incomplete_response":
+            return (
+                "Agent produced incomplete responses omitting key details requested by the user.",
+                "Ensure every sub-question and core requirement in the user's prompt is completely answered.",
+                "Derived from clustered negative feedback regarding incomplete answers.",
+                "incomplete_response",
             )
         if top_category == "constraint_violation":
             return (

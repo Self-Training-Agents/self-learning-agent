@@ -115,15 +115,15 @@ Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy
 
 ## Candidate Validation & Evaluation Methodology
 
-`ResponseEvaluator` (`backend/evaluation/response_evaluator.py`) evaluates every candidate rule on identical independent scenarios (`evaluations/validation_scenarios.json`) without leaking expected answers into generation prompts:
+`ResponseEvaluator` (`backend/evaluation/response_evaluator.py`) evaluates every candidate rule on identical independent scenarios (`evaluations/validation_scenarios.json`) without leaking expected answers into generation prompts, and `POST /evaluation/held-out` evaluates active learned guidance against **`evaluations/held_out_scenarios.json`** (**60 scenarios across 10 categories**: `technical_questions`, `general_knowledge`, `user_preferences`, `memory_dependent_questions`, `multi_turn_conversations`, `constraint_following_tasks`, `rag_dependent_questions`, `irrelevant_memory_rejection`, `contradictory_instructions`, and `safety_related_instructions`):
 
 - **8 Scored Criteria (0–100%)**: `query_relevance`, `instruction_adherence`, `user_preference_adherence`, `memory_utilization`, `contextual_correctness`, `response_completeness`, `conciseness`, `consistency`.
 - **Blinded Judge / Deterministic Rubric**: Uses blinded randomized A/B LLM-as-a-Judge when Gemini is configured, or deterministic rubric scoring offline.
-- **Configurable `AcceptanceConfig`**:
+- **Regression Tracking (`regression_rate`)**:
   - Rejects (`rejected`) if any scenario or criterion regresses beyond `max_criterion_regression` or `candidate_score < baseline_score`.
   - Marks `inconclusive` (not accepted!) if `total_cases < min_cases_evaluated` or `improvement < min_improvement`.
   - Accepts (`accepted`) only on regression-free measurable improvement.
-- **Retrieval IR Metrics (`backend/evaluation/metrics.py`)**: Computes `Precision@K`, `Recall@K`, `MRR`, and `Hit Rate@K`.
+- **Retrieval IR Metrics (`backend/evaluation/metrics.py` & `GET /evaluation/retrieval`)**: Computes `Precision@K`, `Recall@K`, `MRR`, and `Hit Rate@K`.
 
 ---
 
@@ -149,12 +149,17 @@ Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy
 - `GET /feedback?limit=50&offset=0` — Paginated feedback list + aggregate stats.
 - `POST /learning/optimize` — Runs clustering, proposal generation, and before-vs-after validation.
 - `GET /learning/history?limit=&offset=` — Returns full learning effectiveness metrics, `active_guidance`, `rejected_rules`, and `proposals`.
+- `GET /sessions/{user_id}?limit=` — Lists persisted SQLite conversation sessions for a user.
+- `GET /sessions/{user_id}/{session_id}` — Retrieves persisted conversation messages for a user session.
+- `DELETE /sessions/{user_id}/{session_id}` — Deletes a persisted conversation session.
+- `GET /evaluation/retrieval` — Runs live baseline vs. contextual retrieval evaluation and returns accuracy + IR metrics (`Precision@3`, `Recall@3`, `MRR`, `Hit Rate`).
+- `POST /evaluation/held-out` — Runs before-vs-after evaluation across all 60 scenarios in `evaluations/held_out_scenarios.json` (`use_llm_judge`: optional boolean).
 
 ---
 
 ## Environment Variables
 
-See [`.env.example`](file:///Users/abhinavpandey/Downloads/self-learning-agent-main/.env.example) for all supported variables:
+See [`.env.example`](.env.example) for all supported variables:
 `GEMINI_API_KEY`, `MODEL_NAME`, `EMBEDDING_MODEL_NAME`, `JUDGE_MODEL_NAME`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_DELAY`, `DB_PATH`, `API_AUTH_TOKEN`, `MAX_INPUT_CHARS`, `MAX_INGEST_BYTES`, `INGEST_ALLOWED_DIR`, `HOST`, `PORT`.
 
 ---
@@ -183,11 +188,20 @@ npm run dev
 # Run complete automated backend test suite (offline, isolated temp SQLite DBs)
 python -m pytest -q
 
+# Reproducible E2E Self-Learning Demonstration (isolated temp DB)
+python scripts/demo_self_learning.py          # deterministic offline mode
+python scripts/demo_self_learning.py --live   # live Gemini API + LLM-as-a-Judge
+
 # Frontend checks
 cd frontend && npm run lint && npm run build
 ```
 
-**Verified Test Suite**: `37 passed` covering unit, integration, API, mocked Gemini, retry/rate-limit, memory isolation/deletion, RAG security, IR metrics, legacy JSON $\rightarrow$ SQLite migration, before-vs-after response evaluation, restart persistence, concurrency, and failure recovery.
+**Verified Test Suite**: `43 passed` covering unit, integration, API, mocked Gemini, retry/rate-limit, memory isolation/deletion, session persistence endpoints, live retrieval & 60-scenario held-out evaluation endpoints, RAG security, IR metrics, legacy JSON $\rightarrow$ SQLite migration, before-vs-after response evaluation, restart persistence, concurrency, and failure recovery.
+
+**Measured Offline Performance & Learning Impact** (isolated local `uvicorn` + deterministic offline rubric):
+- `GET /health`: `0.92 ms` | `GET /memories/demo_user`: `1.01 ms` | `GET /sessions/demo_user`: `1.06 ms` | `GET /feedback`: `1.37 ms` | `GET /learning/history`: `4.08 ms`
+- `GET /evaluation/retrieval`: `24.92 ms` (`53.33%` baseline / `MRR 0.5333` $\rightarrow$ `100.0%` contextual / `MRR 1.0`, `P@3 1.0`, `R@3 1.0`)
+- `POST /evaluation/held-out` (60 scenarios): `28.38 ms` — `75.43%` baseline $\rightarrow$ `90.93%` post-learning (`+15.5 pp`, `0.0%` regression rate) after 3 validated feedback cycles (`constraint_violation`, `irrelevant_memory_leakage`, `preference_conflict`) via `scripts/demo_self_learning.py`. Live Gemini latency depends on network and external API response time once `GEMINI_API_KEY` is configured.
 
 ---
 

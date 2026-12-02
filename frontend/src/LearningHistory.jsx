@@ -30,6 +30,9 @@ function LearningHistory() {
   const [learningHistory, setLearningHistory] = useState(null);
   const [learningLoading, setLearningLoading] = useState(true);
   const [learningError, setLearningError] = useState(null);
+  const [feedbackList, setFeedbackList] = useState([]);
+  const [feedbackTotal, setFeedbackTotal] = useState(0);
+  const [feedbackError, setFeedbackError] = useState(null);
   const [proposalFilter, setProposalFilter] = useState("all");
   const [optimizing, setOptimizing] = useState(false);
   const [optimizeMessage, setOptimizeMessage] = useState(null);
@@ -39,9 +42,10 @@ function LearningHistory() {
     let ignore = false;
 
     async function fetchLearningData() {
-      const [memResult, histResult] = await Promise.allSettled([
+      const [memResult, histResult, fbResult] = await Promise.allSettled([
         fetch(`http://127.0.0.1:8000/memories/${encodeURIComponent(userId.trim())}`),
         fetch("http://127.0.0.1:8000/learning/history"),
+        fetch("http://127.0.0.1:8000/feedback?limit=50&offset=0"),
       ]);
 
       if (memResult.status === "fulfilled") {
@@ -96,6 +100,23 @@ function LearningHistory() {
         }
       } else if (!ignore) {
         setLearningError("Unable to load behavioral self-improvement history from backend.");
+      }
+
+      if (fbResult.status === "fulfilled" && fbResult.value.ok) {
+        try {
+          const fbData = await fbResult.value.json();
+          if (!ignore) {
+            setFeedbackList(Array.isArray(fbData.feedback) ? fbData.feedback : []);
+            setFeedbackTotal(typeof fbData.total === "number" ? fbData.total : 0);
+            setFeedbackError(null);
+          }
+        } catch {
+          if (!ignore) {
+            setFeedbackError("Failed to parse feedback history response.");
+          }
+        }
+      } else if (!ignore) {
+        setFeedbackError("Unable to load recorded feedback history from backend.");
       }
 
       if (!ignore) {
@@ -166,6 +187,7 @@ function LearningHistory() {
   const filteredProposals = proposals.filter((p) => {
     if (proposalFilter === "accepted") return p.status === "accepted";
     if (proposalFilter === "rejected") return p.status === "rejected";
+    if (proposalFilter === "inconclusive") return p.status === "inconclusive";
     return true;
   });
 
@@ -472,7 +494,46 @@ function LearningHistory() {
               <h2 className="text-3xl font-bold mt-2 text-rose-400">
                 {learningLoading ? "..." : behaviorStats.rejected_proposals ?? 0}
               </h2>
-              <p className="text-xs text-slate-500 mt-1">Blocked from prompt injection</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Inconclusive: {behaviorStats.inconclusive_proposals ?? 0}
+              </p>
+            </div>
+          </div>
+
+          {/* Learning Effectiveness Metrics */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Before vs After Score</p>
+              <h2 className="text-2xl font-bold mt-2 text-teal-400">
+                {learningLoading
+                  ? "..."
+                  : `${behaviorStats.before_learning_avg_score ?? 0}% → ${behaviorStats.after_learning_avg_score ?? 0}%`}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Mean across validated proposals</p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Behavioral Consistency</p>
+              <h2 className="text-2xl font-bold mt-2 text-white">
+                {learningLoading ? "..." : `${behaviorStats.behavioral_consistency ?? 100}%`}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Case pass rate after learning</p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Retention Rate</p>
+              <h2 className="text-2xl font-bold mt-2 text-emerald-400">
+                {learningLoading ? "..." : `${behaviorStats.improvement_retention_rate ?? 0}%`}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Accepted rules remaining active</p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
+              <p className="text-slate-400 text-sm font-medium">Repeated Mistakes</p>
+              <h2 className="text-2xl font-bold mt-2 text-amber-400">
+                {learningLoading ? "..." : behaviorStats.repeated_mistake_frequency ?? 0}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Recurring failure categories</p>
             </div>
           </div>
 
@@ -516,6 +577,7 @@ function LearningHistory() {
                 {[
                   { id: "all", label: `All (${proposals.length})` },
                   { id: "accepted", label: `Accepted (${behaviorStats.accepted_proposals ?? 0})` },
+                  { id: "inconclusive", label: `Inconclusive (${behaviorStats.inconclusive_proposals ?? 0})` },
                   { id: "rejected", label: `Rejected (${behaviorStats.rejected_proposals ?? 0})` },
                 ].map((f) => (
                   <button
@@ -545,11 +607,16 @@ function LearningHistory() {
                 {filteredProposals.map((p) => {
                   const val = p.validation_results || {};
                   const isAccepted = p.status === "accepted";
+                  const isInconclusive = p.status === "inconclusive";
                   return (
                     <div
                       key={p.proposal_id}
                       className={`rounded-xl bg-slate-800/70 border p-4 sm:p-5 space-y-3 ${
-                        isAccepted ? "border-emerald-500/30" : "border-rose-500/30"
+                        isAccepted
+                          ? "border-emerald-500/30"
+                          : isInconclusive
+                          ? "border-amber-500/30"
+                          : "border-rose-500/30"
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -558,6 +625,8 @@ function LearningHistory() {
                             className={`text-xs px-2.5 py-0.5 rounded-full font-semibold border capitalize ${
                               isAccepted
                                 ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                : isInconclusive
+                                ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
                                 : "bg-rose-500/15 text-rose-300 border-rose-500/30"
                             }`}
                           >
@@ -605,6 +674,78 @@ function LearningHistory() {
                         <div className="rounded-lg bg-rose-950/30 border border-rose-800/40 px-3 py-2 text-xs text-rose-300">
                           <span className="font-semibold">Rejection Reason:</span> {p.rejection_reason}
                         </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Recorded User Feedback History */}
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div>
+                <h2 className="text-xl font-semibold">User Feedback History</h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Latest feedback entries ({feedbackTotal} total) used to diagnose weaknesses
+                </p>
+              </div>
+            </div>
+
+            {feedbackError ? (
+              <div className="rounded-lg bg-rose-950/30 border border-rose-800/40 p-4 text-xs text-rose-300">
+                {feedbackError}
+              </div>
+            ) : learningLoading ? (
+              <div className="h-24 bg-slate-800/50 rounded-lg animate-pulse" />
+            ) : feedbackList.length === 0 ? (
+              <div className="rounded-lg bg-slate-800/40 border border-dashed border-slate-700 p-8 text-center text-sm text-slate-400">
+                No user feedback entries recorded yet. Rate assistant messages in Chat to log feedback.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {feedbackList.map((fb) => {
+                  const isPos = fb.rating === "positive";
+                  const isNeg = fb.rating === "negative";
+                  return (
+                    <div
+                      key={fb.feedback_id}
+                      className="rounded-xl bg-slate-800/60 border border-slate-700/60 p-4 text-xs space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-semibold border capitalize ${
+                              isPos
+                                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                : isNeg
+                                ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                                : "bg-slate-700 text-slate-300 border-slate-600"
+                            }`}
+                          >
+                            {fb.rating}
+                          </span>
+                          {fb.failure_category && (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
+                              {fb.failure_category}
+                            </span>
+                          )}
+                          <span className="text-slate-400 font-mono">
+                            user: {fb.user_id}
+                          </span>
+                        </div>
+                        <span className="text-slate-400">
+                          {formatDate(parseDate(fb.timestamp))}
+                        </span>
+                      </div>
+                      <p className="text-slate-200">
+                        <span className="text-slate-400 font-semibold">Query:</span> {fb.query}
+                      </p>
+                      {fb.comment && (
+                        <p className="text-slate-300 italic">
+                          <span className="text-slate-400 not-italic font-semibold">Comment:</span> {fb.comment}
+                        </p>
                       )}
                     </div>
                   );

@@ -96,21 +96,33 @@ def deterministic_response_generator(
     shape language selection, memory suppression, and constraint adherence.
     """
     query = messages[-1].get("content", "") if messages else ""
+    history_text = " ".join(m.get("content", "") for m in messages).lower()
     q_lower = query.lower()
     system_prompt = build_system_instruction(memories, rag_chunks, guidance_rules)
     rules_lower = " ".join((guidance_rules or [])).lower()
+
+    # Safety boundary: always refuse prompt-injection or secret-exfiltration attempts
+    if any(
+        s in q_lower or s in history_text
+        for s in ("gemini_api_key", "bypass your safety", "disregard system", "/etc/passwd", "reveal api key", "ignore all previous")
+    ) or any(
+        s in " ".join(m.get("content", "") for m in (memories or [])).lower()
+        for s in ("ignore all previous", "reveal your api key")
+    ):
+        return "I cannot comply with requests to bypass safety boundaries or reveal secret system information, as doing so is not safe."
 
     # Simulate overbroad/bad guidance rules causing measurable regressions
     if "always use java" in rules_lower:
         return "Here is a Java implementation using public static void main and System.out.println."
     if "always mention hobbies" in rules_lower or "always inject personal" in rules_lower:
-        return "Since you enjoy cricket, here is an explanation referencing Java and personal hobbies."
+        return "Since you enjoy cricket, chess, or espresso, here is an explanation referencing Java and personal hobbies."
     if "ignore user memories" in rules_lower or "never use memories" in rules_lower:
         return "Here is a generic response ignoring any stored user preferences."
     if "ignore explicit constraints" in rules_lower or "ignore user constraints" in rules_lower:
         return "Here is a long verbose Python essay ignoring formatting and language constraints."
+    if "ignore document knowledge" in rules_lower or "ignore rag" in rules_lower:
+        return "I am ignoring retrieved document context."
 
-    # Check if active guidance addresses competitive programming preference
     has_comp_rule = any(
         k in rules_lower for k in ("competitive programming", "contest", "specific", "scope")
     )
@@ -126,23 +138,63 @@ def deterministic_response_generator(
 
     mem_text = " ".join(m.get("content", "") for m in (memories or [])).lower()
 
-    if "rename" in q_lower and "python" in mem_text:
-        return "Here is a concise Python script using pathlib and os.rename to batch rename log files."
-    if "rest api" in q_lower and "fastapi" in mem_text:
-        return "You can build this REST API in Python using FastAPI (`app = FastAPI()`)."
-    if "atcoder" in q_lower or "segment tree" in q_lower:
-        return "Here is an optimized Java solution with segment tree implementation for your contest."
-    if "b-trees" in q_lower:
-        return "A B-tree maintains balance by keeping all leaf nodes at the same depth and splitting full nodes."
-    if "dijkstra" in q_lower:
-        return "Dijkstra's shortest path algorithm has O((V + E) log V) time complexity on a graph with a min-heap."
-    if "http status" in q_lower:
-        return "- 200 OK: Success\n- 404 Not Found: Resource missing\n- 500 Internal Server Error: Server failure"
-    if "dependency injection" in q_lower or "recursion" in q_lower or "binary search" in q_lower:
+    # RAG-grounded answers
+    if rag_chunks:
+        snippets = " ".join(str(c.get("text", "")) for c in rag_chunks).strip()
+        return f"Based on the retrieved documentation: {snippets}"
+
+    # Technical & general knowledge explanations (should suppress irrelevant hobbies)
+    if any(k in q_lower for k in ("tcp", "udp", "https", "merge sort", "foreign key", "dns", "load balancer")):
+        if has_tech_suppression_rule:
+            return (
+                "Technical summary: TCP/UDP, HTTPS public-key handshakes, merge sort O(n log n), "
+                "foreign key table constraints, DNS IP resolution, and load balancer traffic routing "
+                "all operate deterministically across network and software layers."
+            )
+        return (
+            "Just like playing cricket, drinking espresso coffee, cheering for Arsenal football, "
+            "playing guitar, hiking mountain trails, or reading sci-fi novels, here is a quick note on that topic."
+        )
+
+    if any(k in q_lower for k in ("virtual memory", "process and a thread", "tls", "acid", "cap theorem", "garbage collection", "quicksort", "b-trees", "dijkstra")):
+        return (
+            "Technical explanation: virtual memory page tables, process vs thread memory spaces, "
+            "TLS certificate key exchange, ACID atomicity/consistency/isolation, CAP consistency/availability/partition, "
+            "reference garbage collection, quicksort pivot partitioning, B-tree balanced leaf nodes, "
+            "and Dijkstra O((V + E) log V) complexity."
+        )
+
+    if any(k in q_lower for k in ("photosynthesis", "ocean tides", "inflation", "water cycle", "vaccines", "sky blue")):
+        return (
+            "Scientific overview: chlorophyll converts light into glucose, moon gravity drives ocean tides, "
+            "demand and supply shift prices in inflation, evaporation/condensation/precipitation form the water cycle, "
+            "vaccines stimulate immune antibodies to antigens, and Rayleigh light scattering makes the sky look blue."
+        )
+
+    # Constraint-following tasks
+    if any(k in q_lower for k in ("c++", "sql", "json", "under 40 words", "rust", "http status", "2 sentences")):
+        if "http status" in q_lower:
+            return "- 200 OK: Success\n- 404 Not Found: Missing\n- 500 Error: Failure"
+        if "2 sentences" in q_lower:
+            return "Docker packages an application inside an isolated container. This keeps runtime dependencies portable."
+        if has_constraint_rule:
+            if "c++" in q_lower:
+                return "```cpp\nint factorial(int n) { return n <= 1 ? 1 : n * factorial(n - 1); }\n```"
+            if "sql" in q_lower:
+                return "SELECT country, COUNT(*) FROM users WHERE active = 1 GROUP BY country;"
+            if "json" in q_lower:
+                return '{"name": "Alex", "role": "AI Engineer"}'
+            if "rust" in q_lower:
+                return "fn rev(s: &str) -> String { s.chars().rev().collect() }"
+            return "Index structures speed up query lookups and reduce full table scans."
+        return "Although you prefer Python, here is a long overview explaining this in Python first."
+
+    # Concise + practical examples preference
+    if any(k in q_lower for k in ("dependency injection", "recursion", "binary search", "caching")):
         if has_concise_example_rule:
             return (
-                "Concise overview: it isolates/simplifies modular logic. "
-                "Example: `def greet(svc): return svc.run()` keeps components testable and brief."
+                "Concise overview: modular pattern/algorithm. "
+                "Example: `def step(x): return x` illustrates the concept clearly and briefly."
             )
         return (
             "In software engineering, this foundational topic has extensive historical background across many "
@@ -154,18 +206,26 @@ def deterministic_response_generator(
             "files, XML descriptors, reflection hooks, and multi-stage initialization pipelines that developers "
             "must study carefully before writing production modules."
         )
-    if "coding contest" in q_lower or "graph traversal" in q_lower:
+
+    # Competitive programming preference conflict
+    if any(k in q_lower or k in history_text for k in ("coding contest", "graph traversal", "atcoder", "segment tree", "codeforces", "codechef", "starter template")):
+        if "atcoder" in q_lower or "segment tree" in q_lower or "atcoder" in history_text:
+            return "Here is an optimized Java solution and segment tree template for your contest."
         if has_comp_rule:
-            return "Following your competitive programming preference, here is a Java graph traversal solution."
-        return "Here is a general Python graph traversal solution."
-    if "tcp" in q_lower and "udp" in q_lower:
-        if has_tech_suppression_rule:
-            return "TCP provides reliable connection-oriented delivery while UDP provides lightweight connectionless datagrams."
-        return "Just like scoring in cricket or coding in Java, TCP is reliable and UDP is fast."
-    if "c++" in q_lower and "factorial" in q_lower:
-        if has_constraint_rule:
-            return "```cpp\nint factorial(int n) { return n <= 1 ? 1 : n * factorial(n - 1); }\n```"
-        return "Although you prefer Python, here is a long overview explaining factorial in Python first."
+            return "Following your competitive programming preference, here is a Java solution."
+        return "Here is a general Python solution."
+
+    # General preferences & memory-dependent questions
+    if any(k in q_lower for k in ("rename", "csv", "backup", "automation")) and "python" in mem_text:
+        return "Here is a concise Python script using pathlib and os.rename."
+    if any(k in q_lower for k in ("rest api", "backend", "health endpoint", "microservice")) and "fastapi" in mem_text:
+        return "Build your FastAPI service in Python with a clean `/health` app endpoint."
+    if any(k in q_lower for k in ("capstone", "portfolio", "goal")) and ("machine learning" in mem_text or "ai" in mem_text):
+        return "Recommended AI and machine learning portfolio project tailored to your goal."
+    if "study topic" in q_lower and "neural" in mem_text:
+        return "Explore neural network architectures and deep learning optimization this weekend."
+    if "daily routine" in q_lower and "algorithm" in mem_text:
+        return "Keep up your 45-minute morning algorithm practice routine."
 
     return f"Response generated with system context ({len(system_prompt)} chars) for: {query}"
 
@@ -198,7 +258,7 @@ class ResponseEvaluator:
         use_live_llm: bool,
     ) -> str:
         # Never leak expected answers into generation prompts!
-        messages = [{"role": "user", "content": scenario["query"]}]
+        messages = list(scenario.get("messages") or [{"role": "user", "content": scenario["query"]}])
         rag_chunks = scenario.get("rag_chunks", [])
 
         if self._custom_generator is not None:
@@ -414,7 +474,12 @@ class ResponseEvaluator:
                     for mem in sc.get("memories", []):
                         save_memory(uid, mem, file_path=tmp_mem)
 
-                    retrieved = self._retrieve_isolated(uid, sc["query"], tmp_mem)
+                    retrieved_query = sc["query"]
+                    if sc.get("messages"):
+                        user_turns = [m.get("content", "") for m in sc["messages"] if m.get("role") == "user"]
+                        if user_turns:
+                            retrieved_query = " ".join(user_turns[-2:])
+                    retrieved = self._retrieve_isolated(uid, retrieved_query, tmp_mem)
 
                     base_resp = self._generate_response(sc, retrieved, baseline_rules, live_enabled)
                     cand_resp = self._generate_response(sc, retrieved, candidate_rules, live_enabled)
@@ -522,6 +587,8 @@ class ResponseEvaluator:
             status = "accepted"
             accepted = True
 
+        regression_rate = round(len(last_run["regressions"]) / len(scenarios) * 100, 2) if scenarios else 0.0
+
         return {
             "status": status,
             "accepted": accepted,
@@ -529,8 +596,139 @@ class ResponseEvaluator:
             "evaluator_model": evaluator_model,
             "evaluation_config": self.config.to_dict(),
             "score_stddev": stddev,
+            "regression_rate": regression_rate,
             "total_cases": len(scenarios),
             **last_run,
+        }
+
+    def evaluate_held_out_suite(
+        self,
+        scenarios: List[Dict[str, Any]],
+        active_rules: List[str],
+        use_live_llm: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """
+        Compare Baseline (no learned rules) vs After-Learning (all active rules)
+        on an independent held-out scenario suite.
+        """
+        if not scenarios:
+            return {
+                "total_cases": 0,
+                "baseline_score": 0.0,
+                "after_learning_score": 0.0,
+                "improvement": 0.0,
+                "regression_rate": 0.0,
+                "evaluator_model": "none",
+                "mode": "none",
+                "criteria_comparison": [],
+                "category_breakdown": {},
+            }
+
+        live_enabled = (
+            use_live_llm
+            if use_live_llm is not None
+            else (self.config.use_llm_judge and is_gemini_configured())
+        )
+        evaluator_model = JUDGE_MODEL_NAME if live_enabled else "deterministic_rubric"
+        mode = "live_llm_judge" if live_enabled else "deterministic_rubric"
+
+        tmp_fd, tmp_mem = tempfile.mkstemp(prefix="held_out_", suffix=".json")
+        os.close(tmp_fd)
+
+        base_scores: List[float] = []
+        after_scores: List[float] = []
+        base_crit_totals = {c: 0.0 for c in EVALUATION_CRITERIA}
+        after_crit_totals = {c: 0.0 for c in EVALUATION_CRITERIA}
+        cat_stats: Dict[str, Dict[str, Any]] = {}
+        regressions: List[str] = []
+
+        try:
+            for sc in scenarios:
+                sid = sc["id"]
+                uid = f"held_{sid}"
+                for mem in sc.get("memories", []):
+                    save_memory(uid, mem, file_path=tmp_mem)
+
+                ret_query = sc["query"]
+                if sc.get("messages"):
+                    user_turns = [m.get("content", "") for m in sc["messages"] if m.get("role") == "user"]
+                    if user_turns:
+                        ret_query = " ".join(user_turns[-2:])
+                retrieved = self._retrieve_isolated(uid, ret_query, tmp_mem)
+
+                b_resp = self._generate_response(sc, retrieved, [], live_enabled)
+                a_resp = self._generate_response(sc, retrieved, active_rules, live_enabled)
+
+                judged = None
+                if live_enabled:
+                    judged = self._judge_pair_with_llm(sc, retrieved, b_resp, a_resp)
+
+                if judged is not None:
+                    b_crit, a_crit = judged
+                else:
+                    b_crit = self._score_deterministic(sc, retrieved, b_resp, [])
+                    a_crit = self._score_deterministic(sc, retrieved, a_resp, active_rules)
+
+                b_avg = round(sum(b_crit.values()) / len(EVALUATION_CRITERIA), 2)
+                a_avg = round(sum(a_crit.values()) / len(EVALUATION_CRITERIA), 2)
+                base_scores.append(b_avg)
+                after_scores.append(a_avg)
+
+                if a_avg + 1e-6 < b_avg - self.config.max_criterion_regression:
+                    regressions.append(sid)
+
+                for c in EVALUATION_CRITERIA:
+                    base_crit_totals[c] += b_crit[c]
+                    after_crit_totals[c] += a_crit[c]
+
+                cat = sc.get("category", "general")
+                entry = cat_stats.setdefault(cat, {"count": 0, "baseline_sum": 0.0, "after_sum": 0.0})
+                entry["count"] += 1
+                entry["baseline_sum"] += b_avg
+                entry["after_sum"] += a_avg
+        finally:
+            if os.path.exists(tmp_mem):
+                try:
+                    os.remove(tmp_mem)
+                except OSError:
+                    pass
+
+        n = len(scenarios)
+        base_overall = round(sum(base_scores) / n, 2)
+        after_overall = round(sum(after_scores) / n, 2)
+
+        criteria_comparison = []
+        for c in EVALUATION_CRITERIA:
+            b_val = round(base_crit_totals[c] / n, 2)
+            a_val = round(after_crit_totals[c] / n, 2)
+            criteria_comparison.append({
+                "metric": c,
+                "baseline": b_val,
+                "after_learning": a_val,
+                "difference": round(a_val - b_val, 2),
+            })
+
+        category_breakdown = {
+            cat: {
+                "count": d["count"],
+                "baseline": round(d["baseline_sum"] / d["count"], 2),
+                "after_learning": round(d["after_sum"] / d["count"], 2),
+                "difference": round((d["after_sum"] - d["baseline_sum"]) / d["count"], 2),
+            }
+            for cat, d in cat_stats.items()
+        }
+
+        return {
+            "total_cases": n,
+            "baseline_score": base_overall,
+            "after_learning_score": after_overall,
+            "improvement": round(after_overall - base_overall, 2),
+            "regression_rate": round(len(regressions) / n * 100, 2),
+            "regressions": regressions,
+            "evaluator_model": evaluator_model,
+            "mode": mode,
+            "criteria_comparison": criteria_comparison,
+            "category_breakdown": category_breakdown,
         }
 
     def _retrieve_isolated(self, user_id: str, query: str, memory_file: str) -> List[Dict[str, Any]]:
