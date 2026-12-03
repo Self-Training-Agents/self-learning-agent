@@ -4,6 +4,11 @@ import Chat from "./Chat";
 import Evaluation from "./Evaluation";
 import Memory from "./Memory";
 import LearningHistory from "./LearningHistory";
+import {
+  getCompletedInteractions,
+  getInteractionsStorageKey,
+  incrementCompletedInteractions,
+} from "./interactions";
 
 const NAV_ITEMS = [
   { id: "dashboard", label: "Dashboard" },
@@ -15,12 +20,45 @@ const NAV_ITEMS = [
 
 function App() {
   const [activePage, setActivePage] = useState("dashboard");
+  const [userId, setUserId] = useState("demo_user");
+  const [interactionCount, setInteractionCount] = useState(() =>
+    getCompletedInteractions("demo_user")
+  );
   const [mobileNavOpen, setMobileMenuOpen] = useState(false);
 
   const handleNavigate = (page) => {
     setActivePage(page);
     setMobileMenuOpen(false);
   };
+
+  const handleUserIdChange = (nextUserId) => {
+    const trimmed = typeof nextUserId === "string" ? nextUserId.trim() : "";
+    if (trimmed && trimmed !== userId) {
+      setUserId(trimmed);
+      setInteractionCount(getCompletedInteractions(trimmed));
+    }
+  };
+
+  const handleInteractionCompleted = (completedUserId) => {
+    const nextCount = incrementCompletedInteractions(completedUserId);
+    if (completedUserId === userId) {
+      setInteractionCount(nextCount);
+    }
+  };
+
+  const handleSyncInteractionCount = () => {
+    setInteractionCount(getCompletedInteractions(userId));
+  };
+
+  useEffect(() => {
+    const handleStorage = (e) => {
+      if (!e.key || e.key === getInteractionsStorageKey(userId)) {
+        setInteractionCount(getCompletedInteractions(userId));
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [userId]);
 
   useEffect(() => {
     if (!mobileNavOpen) return;
@@ -142,17 +180,32 @@ function App() {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 overflow-y-auto">
-        {activePage === "chat" ? (
-          <Chat />
-        ) : activePage === "evaluation" ? (
-          <Evaluation />
+        <div
+          className={activePage === "chat" ? "block" : "hidden"}
+          aria-hidden={activePage !== "chat" ? "true" : undefined}
+        >
+          <Chat
+            key={userId}
+            userId={userId}
+            isActive={activePage === "chat"}
+            onInteractionCompleted={handleInteractionCompleted}
+          />
+        </div>
+
+        {activePage === "evaluation" ? (
+          <Evaluation userId={userId} />
         ) : activePage === "memory" ? (
-          <Memory />
+          <Memory userId={userId} onUserIdChange={handleUserIdChange} />
         ) : activePage === "learning" ? (
-          <LearningHistory />
-        ) : (
-          <Dashboard onNavigate={handleNavigate} />
-        )}
+          <LearningHistory userId={userId} onUserIdChange={handleUserIdChange} />
+        ) : activePage !== "chat" ? (
+          <Dashboard
+            userId={userId}
+            interactionCount={interactionCount}
+            onRefreshInteractions={handleSyncInteractionCount}
+            onNavigate={handleNavigate}
+          />
+        ) : null}
       </main>
     </div>
   );

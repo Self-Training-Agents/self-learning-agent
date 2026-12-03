@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { API_ENDPOINTS } from "./api";
 
 const CATEGORIES = [
   { id: "all", label: "All" },
@@ -10,17 +11,24 @@ const CATEGORIES = [
   { id: "personal_context", label: "Personal Context" },
 ];
 
-function Memory() {
-  const [userId, setUserId] = useState("demo_user");
-  const [inputUserId, setInputUserId] = useState("demo_user");
+function Memory({ userId = "demo_user", onUserIdChange }) {
+  const [inputUserId, setInputUserId] = useState(userId);
+  const [prevUserId, setPrevUserId] = useState(userId);
   const [memories, setMemories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [refreshCount, setRefreshCount] = useState(0);
   const [fetchedAt, setFetchedAt] = useState(() => Date.now());
   const [deletingId, setDeletingId] = useState(null);
+
+  if (userId !== prevUserId) {
+    setPrevUserId(userId);
+    setInputUserId(userId);
+    setLoading(true);
+  }
 
   useEffect(() => {
     let ignore = false;
@@ -28,7 +36,7 @@ function Memory() {
     async function loadData() {
       try {
         const response = await fetch(
-          `http://127.0.0.1:8000/memories/${encodeURIComponent(userId.trim())}`
+          API_ENDPOINTS.memories(userId.trim())
         );
 
         if (!response.ok) {
@@ -52,6 +60,7 @@ function Memory() {
           setMemories(Array.isArray(data.memories) ? data.memories : []);
           setFetchedAt(Date.now());
           setError(null);
+          setLoadFailed(false);
         }
       } catch (err) {
         if (!ignore) {
@@ -65,6 +74,7 @@ function Memory() {
               "Cannot connect to the AI backend. Please make sure the backend server is running.";
           }
           setError(errorMessage);
+          setLoadFailed(true);
           setMemories([]);
         }
       } finally {
@@ -86,9 +96,13 @@ function Memory() {
   const handleUserSubmit = (e) => {
     e.preventDefault();
     const nextUser = inputUserId.trim();
-    if (nextUser && nextUser !== userId) {
+    if (!nextUser) {
+      setInputUserId(userId);
+      return;
+    }
+    if (nextUser !== userId) {
       setLoading(true);
-      setUserId(nextUser);
+      onUserIdChange?.(nextUser);
     } else {
       setLoading(true);
       setRefreshCount((c) => c + 1);
@@ -106,7 +120,7 @@ function Memory() {
     setError(null);
     try {
       const res = await fetch(
-        `http://127.0.0.1:8000/memories/${encodeURIComponent(userId.trim())}/${mem.id}`,
+        API_ENDPOINTS.deleteMemory(userId.trim(), mem.id),
         { method: "DELETE" }
       );
       if (!res.ok) {
@@ -234,12 +248,12 @@ function Memory() {
                 value={inputUserId}
                 onChange={(e) => setInputUserId(e.target.value)}
                 placeholder="user_id"
-                className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus:border-teal-500 w-36 sm:w-44 transition-colors"
+                className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent w-36 sm:w-44 transition-colors"
               />
             </div>
             <button
               type="submit"
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0"
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
             >
               Switch
             </button>
@@ -250,13 +264,15 @@ function Memory() {
             onClick={handleRefresh}
             disabled={loading}
             title="Refresh memories"
-            className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white p-2 sm:px-4 sm:py-2 rounded-lg font-medium text-sm flex items-center gap-2 transition-colors shrink-0"
+            aria-label="Refresh memories"
+            className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white p-2 sm:px-4 sm:py-2 rounded-lg font-medium text-sm flex items-center gap-2 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
           >
             <svg
               className={`w-4 h-4 ${loading ? "animate-spin" : ""}`}
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
+              aria-hidden="true"
             >
               <path
                 strokeLinecap="round"
@@ -272,12 +288,16 @@ function Memory() {
 
       {/* Dismissible Error Banner */}
       {error && (
-        <div className="mb-6 bg-rose-950/40 border border-rose-800/60 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-sm text-rose-200">
+        <div
+          role="alert"
+          className="mb-6 bg-rose-950/40 border border-rose-800/60 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-sm text-rose-200"
+        >
           <div className="flex items-start gap-2.5">
             <svg
               className="w-5 h-5 text-rose-400 shrink-0 mt-0.5"
               viewBox="0 0 20 20"
               fill="currentColor"
+              aria-hidden="true"
             >
               <path
                 fillRule="evenodd"
@@ -293,7 +313,8 @@ function Memory() {
           <button
             type="button"
             onClick={() => setError(null)}
-            className="text-rose-400 hover:text-rose-200 text-xs px-2 py-0.5 rounded hover:bg-rose-900/50 transition-colors"
+            aria-label="Dismiss connection error"
+            className="text-rose-400 hover:text-rose-200 text-xs px-2 py-0.5 rounded hover:bg-rose-900/50 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
           >
             Dismiss
           </button>
@@ -305,7 +326,7 @@ function Memory() {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 sm:p-6 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Total Memories</p>
           <h2 className="text-3xl font-bold mt-2 text-white">
-            {loading && memories.length === 0 ? "..." : totalMemories}
+            {loading ? "..." : totalMemories}
           </h2>
           <p className="text-xs text-slate-500 mt-1">For user: {userId}</p>
         </div>
@@ -313,7 +334,7 @@ function Memory() {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 sm:p-6 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Distinct Categories</p>
           <h2 className="text-3xl font-bold mt-2 text-teal-400">
-            {loading && memories.length === 0 ? "..." : distinctCategories}
+            {loading ? "..." : distinctCategories}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Types of stored facts</p>
         </div>
@@ -321,7 +342,7 @@ function Memory() {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 sm:p-6 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Recent Updates</p>
           <h2 className="text-3xl font-bold mt-2 text-indigo-400">
-            {loading && memories.length === 0 ? "..." : recentlyUpdated}
+            {loading ? "..." : recentlyUpdated}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Active within last 7 days</p>
         </div>
@@ -337,6 +358,7 @@ function Memory() {
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
+              aria-hidden="true"
             >
               <path
                 strokeLinecap="round"
@@ -351,7 +373,8 @@ function Memory() {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search memories by content, scope, keyword, or source..."
-            className={`w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 py-2.5 text-sm sm:text-base text-white placeholder-slate-500 outline-none focus:border-teal-500 transition-colors ${
+            aria-label="Search memories"
+            className={`w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 py-2.5 text-sm sm:text-base text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent transition-colors ${
               searchQuery ? "pr-14" : "pr-4"
             }`}
           />
@@ -359,7 +382,8 @@ function Memory() {
             <button
               type="button"
               onClick={() => setSearchQuery("")}
-              className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-white text-xs"
+              aria-label="Clear search query"
+              className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-white text-xs rounded-r-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
             >
               Clear
             </button>
@@ -374,8 +398,9 @@ function Memory() {
               <button
                 key={cat.id}
                 type="button"
+                aria-pressed={isActive}
                 onClick={() => setSelectedCategory(cat.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
                   isActive
                     ? "bg-teal-600 text-white border-teal-500 shadow-sm"
                     : "bg-slate-800 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700/60"
@@ -398,7 +423,7 @@ function Memory() {
         </div>
 
         {/* Loading Skeleton */}
-        {loading && memories.length === 0 ? (
+        {loading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {[1, 2, 3, 4].map((n) => (
               <div
@@ -415,6 +440,23 @@ function Memory() {
               </div>
             ))}
           </div>
+        ) : error || loadFailed ? (
+          /* Error State: Backend failed to respond */
+          <div className="rounded-lg bg-rose-950/20 border border-rose-800/40 p-8 text-center my-4">
+            <p className="text-rose-200 font-medium">
+              Unable to load memories for &quot;{userId}&quot;.
+            </p>
+            <p className="text-xs text-slate-400 mt-1">
+              Make sure the backend server is running, then try again.
+            </p>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              className="mt-4 text-xs font-semibold text-rose-200 hover:text-white px-3.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            >
+              Retry
+            </button>
+          </div>
         ) : memories.length === 0 ? (
           /* Empty State: No memories stored for user */
           <div className="rounded-lg bg-slate-800/50 border border-dashed border-slate-700 p-8 text-center my-4">
@@ -424,6 +466,7 @@ function Memory() {
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
+                aria-hidden="true"
               >
                 <path
                   strokeLinecap="round"
@@ -456,7 +499,7 @@ function Memory() {
                 setSearchQuery("");
                 setSelectedCategory("all");
               }}
-              className="mt-4 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors"
+              className="mt-4 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
             >
               Clear filters
             </button>

@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { API_ENDPOINTS } from "./api";
 
 const TIMELINE_FILTERS = [
   { id: "all", label: "All Events" },
@@ -16,13 +17,14 @@ const KNOWN_CATEGORIES = [
   { key: "personal_context", label: "Personal Context", color: "bg-rose-500/15 text-rose-300 border-rose-500/30" },
 ];
 
-function LearningHistory() {
+function LearningHistory({ userId = "demo_user", onUserIdChange }) {
   const [activeTab, setActiveTab] = useState("memory");
-  const [userId, setUserId] = useState("demo_user");
-  const [inputUserId, setInputUserId] = useState("demo_user");
+  const [inputUserId, setInputUserId] = useState(userId);
+  const [prevUserId, setPrevUserId] = useState(userId);
   const [memories, setMemories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [activeFilter, setActiveFilter] = useState("all");
   const [refreshCount, setRefreshCount] = useState(0);
 
@@ -37,15 +39,22 @@ function LearningHistory() {
   const [optimizing, setOptimizing] = useState(false);
   const [optimizeMessage, setOptimizeMessage] = useState(null);
 
+  if (userId !== prevUserId) {
+    setPrevUserId(userId);
+    setInputUserId(userId);
+    setLoading(true);
+    setLearningLoading(true);
+  }
+
   // ─── API Integration with Cancellation Cleanup ─────────────────────────────
   useEffect(() => {
     let ignore = false;
 
     async function fetchLearningData() {
       const [memResult, histResult, fbResult] = await Promise.allSettled([
-        fetch(`http://127.0.0.1:8000/memories/${encodeURIComponent(userId.trim())}`),
-        fetch("http://127.0.0.1:8000/learning/history"),
-        fetch("http://127.0.0.1:8000/feedback?limit=50&offset=0"),
+        fetch(API_ENDPOINTS.memories(userId.trim())),
+        fetch(API_ENDPOINTS.learningHistory()),
+        fetch(API_ENDPOINTS.feedback("?limit=50&offset=0")),
       ]);
 
       if (memResult.status === "fulfilled") {
@@ -65,6 +74,7 @@ function LearningHistory() {
           }
           if (!ignore) {
             setError(errorDetail);
+            setLoadFailed(true);
             setMemories([]);
           }
         } else {
@@ -73,16 +83,19 @@ function LearningHistory() {
             if (!ignore) {
               setMemories(Array.isArray(data.memories) ? data.memories : []);
               setError(null);
+              setLoadFailed(false);
             }
           } catch {
             if (!ignore) {
               setError("Failed to parse memories response.");
+              setLoadFailed(true);
               setMemories([]);
             }
           }
         }
       } else if (!ignore) {
         setError("Cannot connect to the AI backend. Please make sure the backend server is running.");
+        setLoadFailed(true);
         setMemories([]);
       }
 
@@ -139,7 +152,7 @@ function LearningHistory() {
     setOptimizeMessage(null);
     setLearningError(null);
     try {
-      const res = await fetch("http://127.0.0.1:8000/learning/optimize", {
+      const res = await fetch(API_ENDPOINTS.learningOptimize(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ limit: 10 }),
@@ -161,9 +174,13 @@ function LearningHistory() {
   const handleUserSubmit = (e) => {
     e.preventDefault();
     const nextUser = inputUserId.trim();
-    if (nextUser && nextUser !== userId) {
+    if (!nextUser) {
+      setInputUserId(userId);
+      return;
+    }
+    if (nextUser !== userId) {
       setLoading(true);
-      setUserId(nextUser);
+      onUserIdChange?.(nextUser);
     } else {
       setLoading(true);
       setRefreshCount((c) => c + 1);
@@ -326,12 +343,12 @@ function LearningHistory() {
                 value={inputUserId}
                 onChange={(e) => setInputUserId(e.target.value)}
                 placeholder="user_id"
-                className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus:border-teal-500 w-36 sm:w-44 transition-colors"
+                className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent w-36 sm:w-44 transition-colors"
               />
             </div>
             <button
               type="submit"
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0"
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
             >
               Switch
             </button>
@@ -342,13 +359,15 @@ function LearningHistory() {
             onClick={handleRefresh}
             disabled={loading}
             title="Refresh learning history"
-            className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white p-2 sm:px-4 sm:py-2 rounded-lg font-medium text-sm flex items-center gap-2 transition-colors shrink-0"
+            aria-label="Refresh learning history"
+            className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white p-2 sm:px-4 sm:py-2 rounded-lg font-medium text-sm flex items-center gap-2 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
           >
             <svg
               className={`w-4 h-4 ${loading ? "animate-spin" : ""}`}
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
+              aria-hidden="true"
             >
               <path
                 strokeLinecap="round"
@@ -364,12 +383,16 @@ function LearningHistory() {
 
       {/* Dismissible Connection Error Banner */}
       {error && (
-        <div className="mb-6 bg-rose-950/40 border border-rose-800/60 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-sm text-rose-200">
+        <div
+          role="alert"
+          className="mb-6 bg-rose-950/40 border border-rose-800/60 rounded-xl px-4 py-3 flex items-start justify-between gap-3 text-sm text-rose-200"
+        >
           <div className="flex items-start gap-2.5">
             <svg
               className="w-5 h-5 text-rose-400 shrink-0 mt-0.5"
               viewBox="0 0 20 20"
               fill="currentColor"
+              aria-hidden="true"
             >
               <path
                 fillRule="evenodd"
@@ -385,7 +408,8 @@ function LearningHistory() {
           <button
             type="button"
             onClick={() => setError(null)}
-            className="text-rose-400 hover:text-rose-200 text-xs px-2 py-0.5 rounded hover:bg-rose-900/50 transition-colors"
+            aria-label="Dismiss connection error"
+            className="text-rose-400 hover:text-rose-200 text-xs px-2 py-0.5 rounded hover:bg-rose-900/50 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
           >
             Dismiss
           </button>
@@ -761,7 +785,7 @@ function LearningHistory() {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Knowledge Acquired</p>
           <h2 className="text-3xl font-bold mt-2 text-white">
-            {loading && memories.length === 0 ? "..." : totalAcquired}
+            {loading ? "..." : totalAcquired}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Total learned facts</p>
         </div>
@@ -769,7 +793,7 @@ function LearningHistory() {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Knowledge Updated</p>
           <h2 className="text-3xl font-bold mt-2 text-indigo-400">
-            {loading && memories.length === 0 ? "..." : totalUpdated}
+            {loading ? "..." : totalUpdated}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Refined after creation</p>
         </div>
@@ -777,7 +801,7 @@ function LearningHistory() {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Knowledge Recalled</p>
           <h2 className="text-3xl font-bold mt-2 text-amber-400">
-            {loading && memories.length === 0 ? "..." : totalRecalled}
+            {loading ? "..." : totalRecalled}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Retrieved in conversation</p>
         </div>
@@ -785,7 +809,7 @@ function LearningHistory() {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Utilization Rate</p>
           <h2 className="text-3xl font-bold mt-2 text-teal-400">
-            {loading && memories.length === 0 ? "..." : `${utilizationRate}%`}
+            {loading ? "..." : `${utilizationRate}%`}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Memories actively reused</p>
         </div>
@@ -836,8 +860,9 @@ function LearningHistory() {
                 <button
                   key={f.id}
                   type="button"
+                  aria-pressed={isActive}
                   onClick={() => setActiveFilter(f.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
                     isActive
                       ? "bg-teal-600 text-white border-teal-500 shadow-sm"
                       : "bg-slate-800 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700/60"
@@ -851,7 +876,7 @@ function LearningHistory() {
         </div>
 
         {/* Loading Skeleton */}
-        {loading && memories.length === 0 ? (
+        {loading ? (
           <div className="space-y-4 animate-pulse">
             {[1, 2, 3].map((n) => (
               <div
@@ -864,6 +889,23 @@ function LearningHistory() {
               </div>
             ))}
           </div>
+        ) : error || loadFailed ? (
+          /* Error State: Backend failed to respond */
+          <div className="rounded-lg bg-rose-950/20 border border-rose-800/40 p-8 text-center my-4">
+            <p className="text-rose-200 font-medium">
+              Unable to load learning history for &quot;{userId}&quot;.
+            </p>
+            <p className="text-xs text-slate-400 mt-1">
+              Make sure the backend server is running, then try again.
+            </p>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              className="mt-4 text-xs font-semibold text-rose-200 hover:text-white px-3.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            >
+              Retry
+            </button>
+          </div>
         ) : memories.length === 0 ? (
           /* Empty State: No memories stored */
           <div className="rounded-lg bg-slate-800/40 border border-dashed border-slate-700 p-8 text-center my-4">
@@ -873,6 +915,7 @@ function LearningHistory() {
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
+                aria-hidden="true"
               >
                 <path
                   strokeLinecap="round"
@@ -900,7 +943,7 @@ function LearningHistory() {
             <button
               type="button"
               onClick={() => setActiveFilter("all")}
-              className="mt-3 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors"
+              className="mt-3 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
             >
               Reset filter to All Events
             </button>
