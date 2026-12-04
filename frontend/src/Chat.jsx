@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { API_ENDPOINTS } from "./api";
+import { API_ENDPOINTS, buildApiHeaders } from "./api";
 import { incrementCompletedInteractions } from "./interactions";
 
 const ToastContext = createContext(null);
@@ -777,9 +777,9 @@ function Chat({
     try {
       const response = await fetch(API_ENDPOINTS.chat(), {
         method: "POST",
-        headers: {
+        headers: buildApiHeaders({
           "Content-Type": "application/json",
-        },
+        }),
         signal: controller.signal,
         body: JSON.stringify({
           user_id: userId,
@@ -913,9 +913,9 @@ function Chat({
     try {
       const res = await fetch(API_ENDPOINTS.feedback(), {
         method: "POST",
-        headers: {
+        headers: buildApiHeaders({
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify({
           interaction_id: targetMsg.interactionId || undefined,
           query: targetMsg.userQuery || "Chat query",

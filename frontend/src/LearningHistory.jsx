@@ -1,5 +1,5 @@
-import { useState, useEffect } from "react";
-import { API_ENDPOINTS } from "./api";
+import { useState, useEffect, useRef } from "react";
+import { API_ENDPOINTS, buildApiHeaders } from "./api";
 
 const TIMELINE_FILTERS = [
   { id: "all", label: "All Events" },
@@ -17,6 +17,44 @@ const KNOWN_CATEGORIES = [
   { key: "personal_context", label: "Personal Context", color: "bg-rose-500/15 text-rose-300 border-rose-500/30" },
 ];
 
+function formatApiError(detail, fallback) {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) =>
+        typeof item === "string"
+          ? item
+          : item?.msg || item?.message || item?.detail || JSON.stringify(item)
+      )
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    return detail.message || detail.detail || JSON.stringify(detail);
+  }
+  return fallback;
+}
+
+function summarizeRepeatedMistakes(freqValue) {
+  if (typeof freqValue === "number" && Number.isFinite(freqValue)) {
+    return { total: freqValue, subtitle: "Recurring failure categories" };
+  }
+  if (freqValue && typeof freqValue === "object" && !Array.isArray(freqValue)) {
+    const entries = Object.entries(freqValue).filter(
+      ([, count]) => typeof count === "number" && Number.isFinite(count) && count > 0
+    );
+    const total = entries.reduce((sum, [, count]) => sum + count, 0);
+    const subtitle =
+      entries.length > 0
+        ? entries
+            .map(([cat, count]) => `${cat.replace(/_/g, " ")} (${count})`)
+            .join(", ")
+        : "Recurring failure categories";
+    return { total, subtitle };
+  }
+  return { total: 0, subtitle: "Recurring failure categories" };
+}
+
 function LearningHistory({ userId = "demo_user", onUserIdChange }) {
   const [activeTab, setActiveTab] = useState("memory");
   const [inputUserId, setInputUserId] = useState(userId);
@@ -32,12 +70,27 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
   const [learningHistory, setLearningHistory] = useState(null);
   const [learningLoading, setLearningLoading] = useState(true);
   const [learningError, setLearningError] = useState(null);
+  const [guidanceRecords, setGuidanceRecords] = useState([]);
+  const [guidanceError, setGuidanceError] = useState(null);
+  const [updatingRuleId, setUpdatingRuleId] = useState(null);
+  const [guidanceStatusMessage, setGuidanceStatusMessage] = useState(null);
   const [feedbackList, setFeedbackList] = useState([]);
   const [feedbackTotal, setFeedbackTotal] = useState(0);
   const [feedbackError, setFeedbackError] = useState(null);
   const [proposalFilter, setProposalFilter] = useState("all");
   const [optimizing, setOptimizing] = useState(false);
   const [optimizeMessage, setOptimizeMessage] = useState(null);
+
+  const isMountedRef = useRef(true);
+  const isTogglingGuidanceRef = useRef(false);
+  const guidanceMutationVersionRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   if (userId !== prevUserId) {
     setPrevUserId(userId);
@@ -51,9 +104,11 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     let ignore = false;
 
     async function fetchLearningData() {
-      const [memResult, histResult, fbResult] = await Promise.allSettled([
+      const requestGuidanceVersion = guidanceMutationVersionRef.current;
+      const [memResult, histResult, guidResult, fbResult] = await Promise.allSettled([
         fetch(API_ENDPOINTS.memories(userId.trim())),
         fetch(API_ENDPOINTS.learningHistory()),
+        fetch(API_ENDPOINTS.learningGuidance()),
         fetch(API_ENDPOINTS.feedback("?limit=50&offset=0")),
       ]);
 
@@ -102,17 +157,33 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
       if (histResult.status === "fulfilled" && histResult.value.ok) {
         try {
           const histData = await histResult.value.json();
-          if (!ignore) {
+          if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
             setLearningHistory(histData);
             setLearningError(null);
           }
         } catch {
-          if (!ignore) {
+          if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
             setLearningError("Failed to parse learning history response.");
           }
         }
-      } else if (!ignore) {
+      } else if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
         setLearningError("Unable to load behavioral self-improvement history from backend.");
+      }
+
+      if (guidResult.status === "fulfilled" && guidResult.value.ok) {
+        try {
+          const guidData = await guidResult.value.json();
+          if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
+            setGuidanceRecords(Array.isArray(guidData.guidance) ? guidData.guidance : []);
+            setGuidanceError(null);
+          }
+        } catch {
+          if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
+            setGuidanceError("Failed to parse guidance rules response.");
+          }
+        }
+      } else if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
+        setGuidanceError("Unable to load behavioral guidance rules from backend.");
       }
 
       if (fbResult.status === "fulfilled" && fbResult.value.ok) {
@@ -154,12 +225,14 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     try {
       const res = await fetch(API_ENDPOINTS.learningOptimize(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: 10 }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data?.detail || `Optimization failed with status ${res.status}`);
+        throw new Error(
+          formatApiError(data?.detail, `Optimization failed with status ${res.status}`)
+        );
       }
       setOptimizeMessage(data.message || "Optimization completed.");
       setRefreshCount((c) => c + 1);
@@ -195,9 +268,105 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
 
   // Behavioral self-improvement derived values
   const behaviorStats = learningHistory?.statistics || {};
-  const activeGuidelines = Array.isArray(learningHistory?.active_guidance)
-    ? learningHistory.active_guidance
-    : [];
+  const activeGuidanceCount = guidanceRecords.filter((g) => g.is_active).length;
+  const { total: repeatedMistakeCount, subtitle: repeatedMistakeSubtitle } =
+    summarizeRepeatedMistakes(behaviorStats.repeated_mistake_frequency);
+
+  const handleToggleGuidance = async (ruleId, targetActive) => {
+    if (!ruleId || isTogglingGuidanceRef.current || updatingRuleId !== null) return;
+    isTogglingGuidanceRef.current = true;
+    setUpdatingRuleId(ruleId);
+    setGuidanceError(null);
+    setGuidanceStatusMessage(null);
+
+    try {
+      const res = await fetch(API_ENDPOINTS.updateLearningGuidance(ruleId), {
+        method: "PATCH",
+        headers: buildApiHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ is_active: targetActive }),
+      });
+
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+
+      if (!res.ok) {
+        throw new Error(
+          formatApiError(data?.detail, `Failed to update guidance rule (${res.status})`)
+        );
+      }
+
+      guidanceMutationVersionRef.current += 1;
+      const postPatchVersion = guidanceMutationVersionRef.current;
+
+      if (isMountedRef.current) {
+        if (data?.rule) {
+          setGuidanceRecords((prev) =>
+            prev.map((item) => (item.rule_id === ruleId ? data.rule : item))
+          );
+        }
+        setGuidanceStatusMessage(
+          data?.message ||
+            `Guidance rule #${ruleId} ${targetActive ? "activated" : "deactivated"}.`
+        );
+      }
+
+      const [guidRefresh, histRefresh] = await Promise.allSettled([
+        fetch(API_ENDPOINTS.learningGuidance()),
+        fetch(API_ENDPOINTS.learningHistory()),
+      ]);
+
+      if (
+        isMountedRef.current &&
+        postPatchVersion === guidanceMutationVersionRef.current
+      ) {
+        if (guidRefresh.status === "fulfilled" && guidRefresh.value.ok) {
+          try {
+            const refreshedGuid = await guidRefresh.value.json();
+            if (
+              isMountedRef.current &&
+              postPatchVersion === guidanceMutationVersionRef.current
+            ) {
+              setGuidanceRecords(
+                Array.isArray(refreshedGuid.guidance) ? refreshedGuid.guidance : []
+              );
+            }
+          } catch {
+            // Preserve immediate PATCH response update if refresh JSON parse fails
+          }
+        }
+        if (histRefresh.status === "fulfilled" && histRefresh.value.ok) {
+          try {
+            const refreshedHist = await histRefresh.value.json();
+            if (
+              isMountedRef.current &&
+              postPatchVersion === guidanceMutationVersionRef.current
+            ) {
+              setLearningHistory(refreshedHist);
+            }
+          } catch {
+            // Preserve existing statistics if refresh JSON parse fails
+          }
+        }
+      }
+    } catch (err) {
+      let errMsg = err.message || "Failed to update guidance rule.";
+      if (err.message && err.message.toLowerCase().includes("failed to fetch")) {
+        errMsg = "Cannot connect to the AI backend to update guidance rule.";
+      }
+      if (isMountedRef.current) {
+        setGuidanceError(errMsg);
+      }
+    } finally {
+      isTogglingGuidanceRef.current = false;
+      if (isMountedRef.current) {
+        setUpdatingRuleId(null);
+      }
+    }
+  };
   const proposals = Array.isArray(learningHistory?.proposals)
     ? [...learningHistory.proposals].reverse()
     : [];
@@ -555,35 +724,144 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Repeated Mistakes</p>
               <h2 className="text-2xl font-bold mt-2 text-amber-400">
-                {learningLoading ? "..." : behaviorStats.repeated_mistake_frequency ?? 0}
+                {learningLoading ? "..." : repeatedMistakeCount}
               </h2>
-              <p className="text-xs text-slate-500 mt-1">Recurring failure categories</p>
+              <p className="text-xs text-slate-500 mt-1 break-words">
+                {repeatedMistakeSubtitle}
+              </p>
             </div>
           </div>
 
-          {/* Active Behavioral Guidelines */}
+          {/* Active Behavioral Guidelines Management */}
           <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
-            <h2 className="text-lg font-semibold mb-1">Active Behavioral Guidelines</h2>
-            <p className="text-xs text-slate-400 mb-4">
-              Only validated proposals that passed regression checks are included below.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div>
+                <h2 className="text-lg font-semibold">Behavioral Guidelines Control</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Validated rules from accepted proposals. Only active rules are injected into future prompts.
+                </p>
+              </div>
+              {!learningLoading && guidanceRecords.length > 0 && (
+                <span className="text-xs px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-300 font-medium">
+                  {activeGuidanceCount} active / {guidanceRecords.length} total
+                </span>
+              )}
+            </div>
+
+            {guidanceStatusMessage && (
+              <div className="mb-4 rounded-lg border border-teal-500/30 bg-teal-950/30 px-3.5 py-2.5 text-xs text-teal-200 flex items-center justify-between gap-3">
+                <span>{guidanceStatusMessage}</span>
+                <button
+                  type="button"
+                  onClick={() => setGuidanceStatusMessage(null)}
+                  className="text-teal-400 hover:text-teal-200 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 rounded px-1"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {guidanceError && (
+              <div
+                role="alert"
+                className="mb-4 rounded-lg border border-rose-800/60 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200 flex items-center justify-between gap-3"
+              >
+                <div>
+                  <span className="font-semibold text-rose-300">Guidance Update Error:</span>{" "}
+                  {guidanceError}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGuidanceError(null)}
+                  className="text-rose-400 hover:text-rose-200 text-xs shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded px-1"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             {learningLoading ? (
               <div className="h-16 bg-slate-800/50 rounded-lg animate-pulse" />
-            ) : activeGuidelines.length === 0 ? (
+            ) : guidanceRecords.length === 0 ? (
               <div className="rounded-lg bg-slate-800/40 border border-dashed border-slate-700 p-6 text-center text-xs sm:text-sm text-slate-400">
-                No active behavioral guidelines yet. Negative feedback followed by validation will populate accepted rules here.
+                No behavioral guidance rules recorded yet. Negative feedback followed by validation will populate accepted rules here.
               </div>
             ) : (
-              <ul className="space-y-2.5">
-                {activeGuidelines.map((rule, i) => (
-                  <li
-                    key={i}
-                    className="rounded-lg bg-slate-800/70 border border-emerald-500/30 p-3.5 text-sm text-slate-100 flex items-start gap-2.5"
-                  >
-                    <span className="mt-1.5 h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
-                    <span>{rule}</span>
-                  </li>
-                ))}
+              <ul className="space-y-3">
+                {guidanceRecords.map((rule) => {
+                  const isRuleUpdating = updatingRuleId === rule.rule_id;
+                  return (
+                    <li
+                      key={rule.rule_id}
+                      className={`rounded-lg bg-slate-800/70 border p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                        rule.is_active
+                          ? "border-emerald-500/30"
+                          : "border-slate-700/70 opacity-85"
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full font-semibold border ${
+                              rule.is_active
+                                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                : "bg-slate-700/60 text-slate-300 border-slate-600"
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                rule.is_active ? "bg-emerald-400" : "bg-slate-400"
+                              }`}
+                            />
+                            {rule.is_active ? "Active" : "Inactive"}
+                          </span>
+
+                          <span className="font-mono text-slate-400">
+                            Rule #{rule.rule_id}
+                          </span>
+
+                          {rule.failure_category && (
+                            <span className="px-2 py-0.5 rounded bg-slate-900/70 text-slate-300 border border-slate-700/70 font-mono">
+                              {rule.failure_category}
+                            </span>
+                          )}
+
+                          {rule.created_at && (
+                            <span className="text-slate-400">
+                              {formatDate(parseDate(rule.created_at))}
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-sm text-slate-100 leading-relaxed break-words">
+                          {rule.rule_text}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={
+                          rule.is_active
+                            ? () => handleToggleGuidance(rule.rule_id, false)
+                            : () => handleToggleGuidance(rule.rule_id, true)
+                        }
+                        disabled={updatingRuleId !== null}
+                        aria-label={`${rule.is_active ? "Deactivate" : "Activate"} rule ${rule.rule_id}`}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors shrink-0 self-start sm:self-center disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
+                          rule.is_active
+                            ? "bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border-rose-500/30 focus-visible:ring-rose-500"
+                            : "bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30 focus-visible:ring-emerald-500"
+                        }`}
+                      >
+                        {isRuleUpdating
+                          ? "Updating..."
+                          : rule.is_active
+                          ? "Deactivate"
+                          : "Activate"}
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

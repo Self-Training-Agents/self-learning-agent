@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
-import { API_BASE_URL, API_ENDPOINTS } from "./api";
+import { API_BASE_URL, API_ENDPOINTS, buildApiHeaders } from "./api";
 
 function isRetrievalSuccessful(retrievedList, expectedMemory) {
   if (expectedMemory === null || expectedMemory === undefined) {
@@ -178,7 +178,7 @@ function Evaluation({ userId = "demo_user" }) {
     try {
       const res = await fetch(API_ENDPOINTS.learningOptimize(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: 10 }),
       });
       const data = await res.json();
@@ -200,7 +200,7 @@ function Evaluation({ userId = "demo_user" }) {
     try {
       const res = await fetch(API_ENDPOINTS.evaluationHeldOut(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ use_llm_judge: false }),
       });
       const data = await res.json();

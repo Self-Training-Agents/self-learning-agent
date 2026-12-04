@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { API_ENDPOINTS } from "./api";
+import { API_ENDPOINTS, buildApiHeaders } from "./api";
 
 const CATEGORIES = [
   { id: "all", label: "All" },
@@ -121,7 +121,10 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     try {
       const res = await fetch(
         API_ENDPOINTS.deleteMemory(userId.trim(), mem.id),
-        { method: "DELETE" }
+        {
+          method: "DELETE",
+          headers: buildApiHeaders(),
+        }
       );
       if (!res.ok) {
         let detail = `Failed to delete memory (${res.status})`;

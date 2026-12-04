@@ -235,3 +235,108 @@ def test_failure_categories_and_regressive_rule_rejection():
     assert bad_prop is not None
     assert bad_prop["status"] == "rejected"
     assert bad_prop["validation_results"]["regression_rate"] > 0.0
+
+
+def test_held_out_evaluation_authentication(monkeypatch):
+    stub_report = {
+        "total_cases": 60,
+        "baseline_score": 75.0,
+        "after_learning_score": 75.0,
+        "improvement": 0.0,
+        "regression_rate": 0.0,
+        "regressions": [],
+        "category_breakdown": {},
+        "criteria_comparison": {},
+        "mode": "deterministic_rubric",
+    }
+
+    monkeypatch.setenv("API_AUTH_TOKEN", "held-out-secret-token")
+
+    with patch(
+        "backend.main.optimizer.response_evaluator.evaluate_held_out_suite",
+        return_value=dict(stub_report),
+    ) as mock_eval:
+        unauth = client.post("/evaluation/held-out", json={"use_llm_judge": False})
+        assert unauth.status_code == 401
+
+        bad_bearer = client.post(
+            "/evaluation/held-out",
+            headers={"Authorization": "Bearer wrong-token"},
+            json={"use_llm_judge": False},
+        )
+        assert bad_bearer.status_code == 401
+
+        bad_key = client.post(
+            "/evaluation/held-out",
+            headers={"X-API-Key": "wrong-token"},
+            json={"use_llm_judge": False},
+        )
+        assert bad_key.status_code == 401
+        assert mock_eval.call_count == 0
+
+        ok_bearer = client.post(
+            "/evaluation/held-out",
+            headers={"Authorization": "Bearer held-out-secret-token"},
+            json={"use_llm_judge": False},
+        )
+        assert ok_bearer.status_code == 200
+        assert ok_bearer.json()["total_cases"] == 60
+
+        ok_key = client.post(
+            "/evaluation/held-out",
+            headers={"X-API-Key": "held-out-secret-token"},
+            json={"use_llm_judge": False},
+        )
+        assert ok_key.status_code == 200
+        assert mock_eval.call_count == 2
+
+
+def test_held_out_evaluation_body_query_compatibility_and_precedence():
+    stub_report = {
+        "total_cases": 60,
+        "baseline_score": 75.0,
+        "after_learning_score": 75.0,
+        "improvement": 0.0,
+        "regression_rate": 0.0,
+        "regressions": [],
+        "category_breakdown": {},
+        "criteria_comparison": {},
+        "mode": "deterministic_rubric",
+    }
+
+    cases = [
+        # (query_string, json_body, expected_use_live_llm)
+        ("", None, None),
+        ("", {}, None),
+        ("", {"use_live_llm": True}, True),
+        ("", {"use_llm_judge": False}, False),
+        ("", {"use_live_llm": False, "use_llm_judge": True}, False),
+        ("?use_live_llm=true", None, True),
+        ("?use_llm_judge=false", None, False),
+        ("?use_live_llm=false&use_llm_judge=true", None, False),
+        ("?use_live_llm=true&use_llm_judge=true", {"use_llm_judge": False}, False),
+        ("?use_live_llm=false&use_llm_judge=false", {"use_live_llm": True}, True),
+        ("?use_live_llm=true", {}, True),
+    ]
+
+    with patch(
+        "backend.main.optimizer.response_evaluator.evaluate_held_out_suite",
+        side_effect=lambda **kwargs: dict(stub_report),
+    ) as mock_eval:
+        for query_str, body, expected in cases:
+            if body is None:
+                res = client.post(f"/evaluation/held-out{query_str}")
+            else:
+                res = client.post(f"/evaluation/held-out{query_str}", json=body)
+            assert res.status_code == 200
+            assert mock_eval.call_args.kwargs["use_live_llm"] is expected, (
+                f"Failed for query={query_str!r}, body={body!r}: "
+                f"got {mock_eval.call_args.kwargs['use_live_llm']!r}"
+            )
+
+    # Verify real unmocked query-parameter execution works end-to-end
+    real_query_res = client.post("/evaluation/held-out?use_llm_judge=false")
+    assert real_query_res.status_code == 200
+    real_data = real_query_res.json()
+    assert real_data["total_cases"] == 60
+    assert real_data["mode"] == "deterministic_rubric"
