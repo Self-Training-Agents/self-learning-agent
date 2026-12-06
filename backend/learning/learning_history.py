@@ -49,6 +49,10 @@ class LearningHistoryStore:
             rows = conn.execute(query).fetchall()
             return [self._guidance_row_to_dict(r) for r in rows]
 
+    def list_guidance(self, active_only: bool = False) -> List[Dict[str, Any]]:
+        """Compatible alias returning structured validated behavioral guidelines with activation status."""
+        return self.get_guidance_records(include_inactive=not active_only)
+
     def set_guidance_active(self, rule_id: int, is_active: bool) -> Optional[Dict[str, Any]]:
         """Activate or deactivate an existing guidance rule by rule_id. Returns None if not found."""
         if not isinstance(rule_id, int) or isinstance(rule_id, bool) or rule_id <= 0:
@@ -57,8 +61,7 @@ class LearningHistoryStore:
         next_flag = 1 if is_active else 0
         with db_manager.transaction() as conn:
             existing = conn.execute(
-                "SELECT rule_id, proposal_id, rule_text, failure_category, is_active, created_at "
-                "FROM active_guidance WHERE rule_id = ?",
+                "SELECT rule_id FROM active_guidance WHERE rule_id = ?",
                 (rule_id,),
             ).fetchone()
             if not existing:

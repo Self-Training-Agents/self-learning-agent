@@ -374,6 +374,7 @@ class GuidanceRecord(BaseModel):
 
 class GuidanceListResponse(BaseModel):
     total: int
+    count: int
     active_count: int
     guidance: List[GuidanceRecord] = Field(default_factory=list)
 
@@ -772,12 +773,14 @@ def get_learning_history(
         total_interactions=total_interactions,
     )
     guidance = learning_history_store.get_active_guidance()
+    guidance_records = learning_history_store.get_guidance_records(include_inactive=True)
     rejected_rules = learning_history_store.get_rejected_rules()
     proposals = learning_history_store.get_proposals(limit=limit, offset=offset)
 
     return {
         "statistics": stats,
         "active_guidance": guidance,
+        "guidance_records": guidance_records,
         "rejected_rules": rejected_rules,
         "proposals": proposals,
     }
@@ -792,23 +795,15 @@ def list_guidance_records(
     active_count = sum(1 for r in records if r.get("is_active"))
     return GuidanceListResponse(
         total=len(records),
+        count=len(records),
         active_count=active_count,
         guidance=records,
     )
 
 
-@app.patch(
-    "/learning/guidance/{rule_id}",
-    response_model=GuidanceStatusUpdateResponse,
-    dependencies=[Depends(verify_api_auth)],
-)
-def update_guidance_status(
-    request: GuidanceStatusUpdateRequest,
-    rule_id: int = Path(..., ge=1),
-):
-    """Activate or deactivate an existing behavioral guidance rule by rule_id."""
+def _set_guidance_status_response(rule_id: int, is_active: bool) -> GuidanceStatusUpdateResponse:
     try:
-        updated = learning_history_store.set_guidance_active(rule_id, request.is_active)
+        updated = learning_history_store.set_guidance_active(rule_id, is_active)
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
@@ -824,6 +819,39 @@ def update_guidance_status(
         rule=updated,
         message=f"Guidance rule {rule_id} {state_label}.",
     )
+
+
+@app.patch(
+    "/learning/guidance/{rule_id}",
+    response_model=GuidanceStatusUpdateResponse,
+    dependencies=[Depends(verify_api_auth)],
+)
+def update_guidance_status(
+    request: GuidanceStatusUpdateRequest,
+    rule_id: int = Path(..., ge=1),
+):
+    """Activate or deactivate an existing behavioral guidance rule by rule_id."""
+    return _set_guidance_status_response(rule_id, request.is_active)
+
+
+@app.post(
+    "/learning/guidance/{rule_id}/activate",
+    response_model=GuidanceStatusUpdateResponse,
+    dependencies=[Depends(verify_api_auth)],
+)
+def activate_guidance_rule(rule_id: int = Path(..., ge=1)):
+    """Activate an existing behavioral guidance rule by rule_id."""
+    return _set_guidance_status_response(rule_id, True)
+
+
+@app.post(
+    "/learning/guidance/{rule_id}/deactivate",
+    response_model=GuidanceStatusUpdateResponse,
+    dependencies=[Depends(verify_api_auth)],
+)
+def deactivate_guidance_rule(rule_id: int = Path(..., ge=1)):
+    """Deactivate an existing behavioral guidance rule by rule_id without deleting audit history."""
+    return _set_guidance_status_response(rule_id, False)
 
 
 # ─── Session Persistence Endpoints ────────────────────────────────────────────
@@ -944,7 +972,7 @@ def run_live_retrieval_evaluation():
     }
 
 
-@app.post("/evaluation/held-out", dependencies=[Depends(verify_api_auth)])
+@app.post("/evaluation/held-out", dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
 def run_held_out_evaluation(
     request: Optional[HeldOutEvaluationRequest] = Body(default=None),
     use_live_llm: Optional[bool] = Query(default=None),

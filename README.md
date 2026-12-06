@@ -149,7 +149,9 @@ Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy
 - `POST /feedback` — Records rating (`positive`, `negative`, `neutral`) and optional `comment` (`409` on duplicate `interaction_id`).
 - `GET /feedback?limit=50&offset=0` — Paginated feedback list + aggregate stats.
 - `POST /learning/optimize` — Runs clustering, proposal generation, and before-vs-after validation.
-- `GET /learning/history?limit=&offset=` — Returns full learning effectiveness metrics, `active_guidance`, `rejected_rules`, and `proposals`.
+- `GET /learning/history?limit=&offset=` — Returns full learning effectiveness metrics, `active_guidance`, `guidance_records`, `rejected_rules`, and `proposals`.
+- `GET /learning/guidance?active_only=` — Lists validated behavioral guidelines with IDs and activation flags.
+- `PATCH /learning/guidance/{rule_id}` (`{is_active}`) & `POST /learning/guidance/{rule_id}/activate` | `deactivate` — Toggles guidance activation without losing audit history.
 - `GET /sessions/{user_id}?limit=` — Lists persisted SQLite conversation sessions for a user.
 - `GET /sessions/{user_id}/{session_id}` — Retrieves persisted conversation messages for a user session.
 - `DELETE /sessions/{user_id}/{session_id}` — Deletes a persisted conversation session.
@@ -201,7 +203,7 @@ python scripts/demo_self_learning.py --live   # live Gemini API + LLM-as-a-Judge
 cd frontend && npm run lint && npm run build
 ```
 
-**Verified Test Suite**: `54 passed` covering unit, integration, API, mocked Gemini, retry/rate-limit, sliding-window endpoint rate limiting, constant-time API auth & security headers, composite `(user_id, session_id)` isolation, bounded memory eviction, memory deletion, session persistence endpoints, RAG document management (`.txt`, `.md`, `.docx`, zip-bomb guard, `.pdf` graceful fallback without `pypdf`/`PyPDF2`), semantic conflict resolution, feedback idempotency, prompt-injection poisoning guard, long conversation history bounding, live `uvicorn` `SIGTERM` graceful shutdown & restart persistence, live retrieval & 60-scenario held-out evaluation endpoints, IR metrics, legacy JSON $\rightarrow$ SQLite migration, concurrency, and backup/recovery.
+**Verified Test Suite**: `55 passed` covering unit, integration, API, mocked Gemini, retry/rate-limit, sliding-window endpoint rate limiting, constant-time API auth & security headers, composite `(user_id, session_id)` isolation, bounded memory eviction, memory deletion, guidance activation/deactivation, session persistence endpoints, RAG document management (`.txt`, `.md`, `.docx`, zip-bomb guard, `.pdf` graceful fallback without `pypdf`/`PyPDF2`), semantic conflict resolution, feedback idempotency, prompt-injection poisoning guard, long conversation history bounding, live `uvicorn` `SIGTERM` graceful shutdown & restart persistence, live retrieval & 60-scenario held-out evaluation endpoints (query params + JSON bodies), IR metrics, legacy JSON $\rightarrow$ SQLite migration, concurrency, and backup/recovery.
 
 **Measured Offline Performance & Learning Impact** (isolated local `uvicorn` + deterministic offline rubric):
 - `GET /health`: `0.92 ms` | `GET /memories/demo_user`: `1.01 ms` | `GET /sessions/demo_user`: `1.06 ms` | `GET /feedback`: `1.37 ms` | `GET /learning/history`: `4.08 ms`

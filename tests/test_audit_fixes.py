@@ -405,3 +405,57 @@ def test_live_uvicorn_sigterm_graceful_shutdown_and_persistence(tmp_path):
         h2.close()
         p2.send_signal(signal.SIGTERM)
         assert p2.wait(timeout=10) in (0, -signal.SIGTERM)
+
+
+def test_guidance_activation_deactivation_and_held_out_query_or_body():
+    opt = SelfLearningOptimizer()
+    prop = opt.history_store.record_proposal(
+        target_weakness="contest preference",
+        proposed_rule="Always use C++ for Codeforces contest solutions.",
+        rationale="test rule",
+        validation_results={"baseline_score": 70.0, "candidate_score": 82.0, "improvement": 12.0, "regressions": []},
+        status="accepted",
+    )
+    assert prop["status"] == "accepted"
+
+    listed = client.get("/learning/guidance").json()
+    assert listed["count"] == 1
+    rule_id = listed["guidance"][0]["rule_id"]
+    assert listed["guidance"][0]["is_active"] is True
+
+    # Deactivate via POST convenience endpoint -> removed from subsequent /chat applied_guidance
+    deact = client.post(f"/learning/guidance/{rule_id}/deactivate")
+    assert deact.status_code == 200
+    assert deact.json()["rule"]["is_active"] is False
+
+    with patch("backend.main.is_gemini_configured", return_value=True), \
+         patch("backend.main.extract_memory", return_value={"should_remember": False}), \
+         patch("backend.main.run_agent", return_value="Generic reply"):
+        chat_off = client.post("/chat", json={"user_id": "g_user", "message": "Solve problem"}).json()
+        assert chat_off["applied_guidance"] == []
+
+    # Reactivate via PATCH -> restored in subsequent /chat applied_guidance
+    react = client.patch(f"/learning/guidance/{rule_id}", json={"is_active": True})
+    assert react.status_code == 200
+    assert react.json()["rule"]["is_active"] is True
+
+    with patch("backend.main.is_gemini_configured", return_value=True), \
+         patch("backend.main.extract_memory", return_value={"should_remember": False}), \
+         patch("backend.main.run_agent", return_value="C++ reply"):
+        chat_on = client.post("/chat", json={"user_id": "g_user", "message": "Solve problem"}).json()
+        assert "Always use C++ for Codeforces contest solutions." in chat_on["applied_guidance"]
+
+    # Activate convenience endpoint & 404 handling
+    assert client.post(f"/learning/guidance/{rule_id}/activate").status_code == 200
+    assert client.patch("/learning/guidance/999999", json={"is_active": False}).status_code == 404
+
+    # Held-out evaluation accepts query parameters AND JSON bodies seamlessly
+    q1 = client.post("/evaluation/held-out?use_live_llm=false")
+    q2 = client.post("/evaluation/held-out?use_llm_judge=false")
+    b1 = client.post("/evaluation/held-out", json={"use_live_llm": False})
+    b2 = client.post("/evaluation/held-out", json={"use_llm_judge": False})
+    for res in (q1, q2, b1, b2):
+        assert res.status_code == 200
+        data = res.json()
+        assert data["total_cases"] == 60
+        assert data["mode"] == "deterministic_rubric"
