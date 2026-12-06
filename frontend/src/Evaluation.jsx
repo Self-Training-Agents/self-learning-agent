@@ -1,6 +1,51 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
-import { API_BASE_URL, API_ENDPOINTS, buildApiHeaders } from "./api";
+import { API_BASE_URL, API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function formatScoreNumber(value, minDecimals = 1) {
+  if (Number(value.toFixed(minDecimals)) === value) {
+    return value.toFixed(minDecimals);
+  }
+  return String(Math.round(value * 100) / 100);
+}
+
+function formatMetricPercent(value, decimals = 1) {
+  return isFiniteNumber(value) ? `${formatScoreNumber(value, decimals)}%` : "—";
+}
+
+function formatSignedDelta(value, unit = "", decimals = 1) {
+  if (!isFiniteNumber(value)) return "—";
+  const prefix = value >= 0 ? "+" : "";
+  return `${prefix}${formatScoreNumber(value, decimals)}${unit}`;
+}
+
+function getHeldOutModeDisplay(mode) {
+  if (mode === "live_llm_judge") {
+    return {
+      label: "Live LLM Judge",
+      badgeClass:
+        "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+      description: "Live Gemini response generation and LLM-as-a-judge scoring",
+    };
+  }
+  if (mode === "deterministic_rubric") {
+    return {
+      label: "Offline Deterministic Rubric",
+      badgeClass:
+        "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
+      description: "Local rule-based scoring without live Gemini API calls",
+    };
+  }
+  return {
+    label: mode || "Mode Unknown",
+    badgeClass: "bg-slate-700/60 text-slate-300 border-slate-600",
+    description: "Evaluation mode metadata unavailable",
+  };
+}
 
 function isRetrievalSuccessful(retrievedList, expectedMemory) {
   if (expectedMemory === null || expectedMemory === undefined) {
@@ -50,10 +95,12 @@ function Evaluation({ userId = "demo_user" }) {
   };
 
   // ─── Live Diagnostics & Learning Validation State ────────────────────────
+  const [prevUserId, setPrevUserId] = useState(userId);
   const [diagnostics, setDiagnostics] = useState({
     backend: "checking",
     memoryApi: "checking",
     memoryCount: null,
+    geminiConfigured: null,
     error: null,
   });
   const [learningEval, setLearningEval] = useState(null);
@@ -61,6 +108,7 @@ function Evaluation({ userId = "demo_user" }) {
   const [learningEvalError, setLearningEvalError] = useState(null);
   const [retrievalEval, setRetrievalEval] = useState(null);
   const [retrievalEvalError, setRetrievalEvalError] = useState(null);
+  const [useLiveHeldOut, setUseLiveHeldOut] = useState(false);
   const [heldOutEval, setHeldOutEval] = useState(null);
   const [heldOutLoading, setHeldOutLoading] = useState(false);
   const [heldOutError, setHeldOutError] = useState(null);
@@ -69,11 +117,36 @@ function Evaluation({ userId = "demo_user" }) {
   const [loadingDiag, setLoadingDiag] = useState(false);
   const [diagTrigger, setDiagTrigger] = useState(0);
 
+  const isMountedRef = useRef(true);
+  const heldOutLoadingRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  if (userId !== prevUserId) {
+    setPrevUserId(userId);
+    setDiagnostics({
+      backend: "checking",
+      memoryApi: "checking",
+      memoryCount: null,
+      geminiConfigured: null,
+      error: null,
+    });
+    setLoadingDiag(true);
+    setLearningEvalLoading(true);
+  }
+
   useEffect(() => {
     let ignore = false;
 
     async function checkDiagnostics() {
       let backendOnline = false;
+      let geminiConfigured = null;
+      let healthFailureDetail = null;
       let memoryOk = false;
       let memoryCount = null;
       let errMessage = null;
@@ -86,6 +159,19 @@ function Evaluation({ userId = "demo_user" }) {
         const healthRes = await fetch(API_ENDPOINTS.health());
         if (healthRes.ok) {
           backendOnline = true;
+          try {
+            const healthData = await healthRes.json();
+            if (typeof healthData?.gemini_configured === "boolean") {
+              geminiConfigured = healthData.gemini_configured;
+            }
+          } catch {
+            // Legacy/minimal health payload without JSON body still marks backend online
+          }
+        } else {
+          healthFailureDetail = await parseApiError(
+            healthRes,
+            `Backend health check failed with status HTTP ${healthRes.status}.`
+          );
         }
       } catch {
         backendOnline = false;
@@ -111,7 +197,10 @@ function Evaluation({ userId = "demo_user" }) {
           }
         } else if (memResult.status === "fulfilled") {
           memoryOk = false;
-          errMessage = `Memory API returned status HTTP ${memResult.value.status}`;
+          errMessage = await parseApiError(
+            memResult.value,
+            `Memory API returned status HTTP ${memResult.value.status}`
+          );
         } else {
           memoryOk = false;
           errMessage = "Failed to query memories endpoint.";
@@ -123,6 +212,11 @@ function Evaluation({ userId = "demo_user" }) {
           } catch {
             learnErr = "Failed to parse learning validation data.";
           }
+        } else if (learnResult.status === "fulfilled") {
+          learnErr = await parseApiError(
+            learnResult.value,
+            "Failed to load learning validation history."
+          );
         } else {
           learnErr = "Failed to load learning validation history.";
         }
@@ -133,13 +227,24 @@ function Evaluation({ userId = "demo_user" }) {
           } catch {
             retrievalErr = "Failed to parse live retrieval IR metrics.";
           }
+        } else if (retResult.status === "fulfilled") {
+          retrievalErr = await parseApiError(
+            retResult.value,
+            "Failed to load live retrieval IR metrics."
+          );
         } else {
           retrievalErr = "Failed to load live retrieval IR metrics.";
         }
       } else {
-        errMessage = `Cannot connect to backend at ${API_BASE_URL}. Server is currently offline.`;
-        learnErr = "Learning validation unavailable while backend is offline.";
-        retrievalErr = "Live retrieval IR metrics unavailable while backend is offline.";
+        errMessage =
+          healthFailureDetail ||
+          `Cannot connect to backend at ${API_BASE_URL}. Server is currently offline.`;
+        learnErr = healthFailureDetail
+          ? "Learning validation unavailable while backend health check is failing."
+          : "Learning validation unavailable while backend is offline.";
+        retrievalErr = healthFailureDetail
+          ? "Live retrieval IR metrics unavailable while backend health check is failing."
+          : "Live retrieval IR metrics unavailable while backend is offline.";
       }
 
       if (!ignore) {
@@ -147,8 +252,12 @@ function Evaluation({ userId = "demo_user" }) {
           backend: backendOnline ? "online" : "offline",
           memoryApi: memoryOk ? "available" : "unavailable",
           memoryCount,
+          geminiConfigured,
           error: errMessage,
         });
+        if (geminiConfigured === false) {
+          setUseLiveHeldOut(false);
+        }
         setLearningEval(learningData);
         setLearningEvalError(learnErr);
         setRetrievalEval(retrievalData);
@@ -181,10 +290,12 @@ function Evaluation({ userId = "demo_user" }) {
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: 10 }),
       });
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data?.detail || `Optimization failed (${res.status})`);
+        throw new Error(
+          await parseApiError(res, `Optimization failed (${res.status})`)
+        );
       }
+      const data = await res.json();
       setOptimizeStatusMsg(data.message || "Optimization cycle complete.");
       setDiagTrigger((t) => t + 1);
     } catch (err) {
@@ -195,23 +306,44 @@ function Evaluation({ userId = "demo_user" }) {
   };
 
   const handleRunHeldOutEvaluation = async () => {
+    if (heldOutLoadingRef.current || heldOutLoading || diagnostics.backend !== "online") {
+      return;
+    }
+    heldOutLoadingRef.current = true;
+    const effectiveLiveLlm =
+      diagnostics.geminiConfigured === false ? false : useLiveHeldOut;
+    const payload = effectiveLiveLlm
+      ? { use_live_llm: true, use_llm_judge: true }
+      : { use_llm_judge: false };
+
     setHeldOutLoading(true);
     setHeldOutError(null);
     try {
       const res = await fetch(API_ENDPOINTS.evaluationHeldOut(), {
         method: "POST",
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ use_llm_judge: false }),
+        body: JSON.stringify(payload),
       });
-      const data = await res.json();
       if (!res.ok) {
-        throw new Error(data?.detail || `Held-out evaluation failed (${res.status})`);
+        throw new Error(
+          await parseApiError(res, `Held-out evaluation failed (${res.status})`)
+        );
       }
-      setHeldOutEval(data);
+      const data = await res.json();
+      if (isMountedRef.current) {
+        setHeldOutEval(data);
+      }
     } catch (err) {
-      setHeldOutError(err.message || "Failed to execute held-out evaluation suite.");
+      if (isMountedRef.current) {
+        setHeldOutError(
+          err.message || "Failed to execute held-out evaluation suite."
+        );
+      }
     } finally {
-      setHeldOutLoading(false);
+      heldOutLoadingRef.current = false;
+      if (isMountedRef.current) {
+        setHeldOutLoading(false);
+      }
     }
   };
 
@@ -349,18 +481,18 @@ function Evaluation({ userId = "demo_user" }) {
         {retrievalEval?.metrics ? (
           <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-4 sm:p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm sm:text-base font-semibold text-slate-100">
                   Live Retrieval IR Metrics (Top-{retrievalEval.metrics.contextual_ir?.k ?? 3})
                 </h3>
                 <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-teal-500/15 text-teal-300 border border-teal-500/30">
-                  Live Backend Evaluation
+                  Live Backend Evaluation · Deterministic Retrieval (No LLM)
                 </span>
               </div>
               <span className="text-xs text-slate-400 font-mono">
-                Success: {retrievalEval.metrics.baseline_success_rate}% base →{" "}
+                Success: {formatMetricPercent(retrievalEval.metrics.baseline_success_rate, 2)} base →{" "}
                 <span className="text-emerald-400 font-semibold">
-                  {retrievalEval.metrics.contextual_success_rate}% contextual
+                  {formatMetricPercent(retrievalEval.metrics.contextual_success_rate, 2)} contextual
                 </span>
               </span>
             </div>
@@ -560,9 +692,9 @@ function Evaluation({ userId = "demo_user" }) {
                         <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-teal-400 shrink-0">
                           {s.id}
                         </span>
-                        <h4 className="font-semibold text-sm sm:text-base text-slate-100 break-words">
+                        <h3 className="font-semibold text-sm sm:text-base text-slate-100 break-words">
                           {s.description}
-                        </h4>
+                        </h3>
                       </div>
                       <p className="text-xs text-slate-400 line-clamp-1 italic break-words">
                         &quot;{s.query}&quot;
@@ -747,7 +879,7 @@ function Evaluation({ userId = "demo_user" }) {
               type="button"
               onClick={handleTriggerOptimization}
               disabled={optimizing || learningEvalLoading}
-              className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors"
+              className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
             >
               {optimizing ? "Validating..." : "Run Optimization & Validation"}
             </button>
@@ -755,86 +887,237 @@ function Evaluation({ userId = "demo_user" }) {
               type="button"
               onClick={handleRunHeldOutEvaluation}
               disabled={heldOutLoading || diagnostics.backend !== "online"}
-              className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors"
+              className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
             >
-              {heldOutLoading ? "Running 60 Cases..." : "Run Held-Out Suite (60)"}
+              {heldOutLoading
+                ? useLiveHeldOut
+                  ? "Running Live LLM Eval..."
+                  : "Running 60 Cases..."
+                : "Run Held-Out Suite (60)"}
             </button>
           </div>
         </div>
 
+        {/* Held-Out Suite Execution Mode Controls */}
+        <div className="rounded-lg bg-slate-800/50 border border-slate-700/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setUseLiveHeldOut((prev) => !prev)}
+              disabled={
+                heldOutLoading ||
+                diagnostics.backend !== "online" ||
+                diagnostics.geminiConfigured === false
+              }
+              aria-pressed={useLiveHeldOut}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed ${
+                useLiveHeldOut
+                  ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/20"
+                  : "bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-600 hover:text-white"
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  diagnostics.geminiConfigured === false || diagnostics.backend !== "online"
+                    ? "bg-slate-500"
+                    : useLiveHeldOut
+                    ? "bg-emerald-400"
+                    : "bg-indigo-400"
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                Live Gemini + LLM Judge: {useLiveHeldOut ? "On" : "Off"}
+              </span>
+            </button>
+
+            <span className="text-xs text-slate-400">
+              {diagnostics.backend === "checking"
+                ? "Checking backend Gemini availability..."
+                : diagnostics.backend === "offline"
+                ? "Backend offline — Held-Out and Live LLM evaluations unavailable."
+                : diagnostics.geminiConfigured === false
+                ? "Live LLM & LLM Judge unavailable (Gemini is not configured on backend); offline deterministic rubric remains available."
+                : useLiveHeldOut
+                ? "Live mode active (use_live_llm: true, use_llm_judge: true) — calls Gemini API and consumes quota."
+                : "Offline deterministic rubric (use_llm_judge: false) — no Gemini API quota consumed."}
+            </span>
+          </div>
+        </div>
+
         {heldOutError && (
-          <div className="rounded-lg bg-rose-950/30 border border-rose-800/40 px-3.5 py-2.5 text-xs text-rose-300">
-            {heldOutError}
+          <div
+            role="alert"
+            className="rounded-lg bg-rose-950/30 border border-rose-800/40 px-3.5 py-2.5 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>{heldOutError}</span>
+            <button
+              type="button"
+              onClick={handleRunHeldOutEvaluation}
+              disabled={heldOutLoading || diagnostics.backend !== "online"}
+              className="px-2.5 py-1 rounded bg-rose-900/50 hover:bg-rose-900 border border-rose-700/60 text-rose-100 font-medium transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+            >
+              Retry Held-Out Evaluation
+            </button>
           </div>
         )}
 
-        {heldOutEval && (
-          <div className="rounded-xl bg-slate-800/60 border border-indigo-500/30 p-4 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm sm:text-base font-semibold text-white">
-                  Live Held-Out Suite Results ({heldOutEval.total_cases} Scenarios)
-                </h3>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Mode: <span className="font-mono text-indigo-300">{heldOutEval.mode}</span> ·
-                  Active Guidelines: {heldOutEval.active_guidance_count ?? 0} ·
-                  Regression Rate:{" "}
-                  <span className="font-semibold text-slate-200">
-                    {((heldOutEval.regression_rate ?? 0) * 100).toFixed(1)}%
-                  </span>
-                </p>
-              </div>
-              <div className="text-xs font-mono bg-slate-900/70 border border-slate-700 px-3 py-1.5 rounded-lg">
-                Baseline {heldOutEval.baseline_score}% → After{" "}
-                <span className="text-emerald-400 font-bold">{heldOutEval.after_learning_score}%</span>{" "}
-                ({heldOutEval.improvement >= 0 ? "+" : ""}
-                {heldOutEval.improvement} pp)
-              </div>
-            </div>
+        {heldOutEval && (() => {
+          const modeInfo = getHeldOutModeDisplay(heldOutEval.mode);
+          const criteriaRows = Array.isArray(heldOutEval.criteria_comparison)
+            ? heldOutEval.criteria_comparison
+            : [];
+          const categoryEntries =
+            heldOutEval.category_breakdown &&
+            typeof heldOutEval.category_breakdown === "object"
+              ? Object.entries(heldOutEval.category_breakdown)
+              : [];
+          const regressionList = Array.isArray(heldOutEval.regressions)
+            ? heldOutEval.regressions
+            : [];
 
-            {Array.isArray(heldOutEval.criteria_comparison) && heldOutEval.criteria_comparison.length > 0 && (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-700 text-slate-400">
-                      <th className="py-1.5 pr-4 font-semibold">Criterion</th>
-                      <th className="py-1.5 pr-4 font-semibold">Baseline</th>
-                      <th className="py-1.5 pr-4 font-semibold">After Learning</th>
-                      <th className="py-1.5 font-semibold">Difference</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800">
-                    {heldOutEval.criteria_comparison.map((row) => (
-                      <tr key={row.metric}>
-                        <td className="py-1.5 pr-4 text-slate-200 capitalize">
-                          {row.metric.replace(/_/g, " ")}
-                        </td>
-                        <td className="py-1.5 pr-4 font-mono text-slate-400">
-                          {row.baseline}
-                        </td>
-                        <td className="py-1.5 pr-4 font-mono text-teal-300 font-semibold">
-                          {row.after_learning}
-                        </td>
-                        <td
-                          className={`py-1.5 font-mono font-semibold ${
-                            row.difference > 0
-                              ? "text-emerald-400"
-                              : row.difference < 0
-                              ? "text-rose-400"
-                              : "text-slate-400"
-                          }`}
-                        >
-                          {row.difference >= 0 ? "+" : ""}
-                          {row.difference}
-                        </td>
+          return (
+            <div
+              data-testid="held-out-results-card"
+              className="rounded-xl bg-slate-800/60 border border-indigo-500/30 p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm sm:text-base font-semibold text-white">
+                      Live Held-Out Suite Results (
+                      {isFiniteNumber(heldOutEval.total_cases)
+                        ? heldOutEval.total_cases
+                        : "—"}{" "}
+                      Scenarios)
+                    </h3>
+                    <span
+                      data-testid="held-out-mode-badge"
+                      className={`text-[11px] px-2 py-0.5 rounded-full font-medium border ${modeInfo.badgeClass}`}
+                      title={modeInfo.description}
+                    >
+                      {modeInfo.label}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Mode:{" "}
+                    <span className="font-mono text-indigo-300">
+                      {heldOutEval.mode || "—"}
+                    </span>{" "}
+                    · Evaluator:{" "}
+                    <span className="font-mono text-slate-200">
+                      {heldOutEval.evaluator_model || "—"}
+                    </span>{" "}
+                    · Active Guidelines:{" "}
+                    {isFiniteNumber(heldOutEval.active_guidance_count)
+                      ? heldOutEval.active_guidance_count
+                      : "—"}{" "}
+                    · Regression Rate:{" "}
+                    <span className="font-semibold text-slate-200">
+                      {formatMetricPercent(heldOutEval.regression_rate, 1)}
+                    </span>
+                  </p>
+                </div>
+                <div className="text-xs font-mono bg-slate-900/70 border border-slate-700 px-3 py-1.5 rounded-lg">
+                  Baseline {formatMetricPercent(heldOutEval.baseline_score, 1)} → After{" "}
+                  <span className="text-emerald-400 font-bold">
+                    {formatMetricPercent(heldOutEval.after_learning_score, 1)}
+                  </span>{" "}
+                  ({formatSignedDelta(heldOutEval.improvement, " pp", 1)})
+                </div>
+              </div>
+
+              {criteriaRows.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-700 text-slate-400">
+                        <th className="py-1.5 pr-4 font-semibold">Criterion</th>
+                        <th className="py-1.5 pr-4 font-semibold">Baseline</th>
+                        <th className="py-1.5 pr-4 font-semibold">After Learning</th>
+                        <th className="py-1.5 font-semibold">Difference</th>
                       </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800">
+                      {criteriaRows.map((row) => (
+                        <tr key={row.metric}>
+                          <td className="py-1.5 pr-4 text-slate-200 capitalize">
+                            {(row.metric || "unknown").replace(/_/g, " ")}
+                          </td>
+                          <td className="py-1.5 pr-4 font-mono text-slate-400">
+                            {isFiniteNumber(row.baseline) ? row.baseline : "—"}
+                          </td>
+                          <td className="py-1.5 pr-4 font-mono text-teal-300 font-semibold">
+                            {isFiniteNumber(row.after_learning)
+                              ? row.after_learning
+                              : "—"}
+                          </td>
+                          <td
+                            className={`py-1.5 font-mono font-semibold ${
+                              isFiniteNumber(row.difference) && row.difference > 0
+                                ? "text-emerald-400"
+                                : isFiniteNumber(row.difference) && row.difference < 0
+                                ? "text-rose-400"
+                                : "text-slate-400"
+                            }`}
+                          >
+                            {formatSignedDelta(row.difference, "", 1)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400 italic">
+                  No per-criterion comparison breakdown returned for this run.
+                </p>
+              )}
+
+              {categoryEntries.length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-slate-700/60">
+                  <h4 className="text-xs font-semibold text-slate-300">
+                    Category Breakdown
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+                    {categoryEntries.map(([category, stats]) => (
+                      <div
+                        key={category}
+                        className="rounded-lg bg-slate-900/60 border border-slate-700/60 p-2.5 flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <p className="font-medium text-slate-200 capitalize">
+                            {category.replace(/_/g, " ")}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {isFiniteNumber(stats?.count) ? `${stats.count} cases` : "—"}
+                          </p>
+                        </div>
+                        <div className="text-right font-mono">
+                          <p className="text-slate-200">
+                            {formatMetricPercent(stats?.baseline, 1)} →{" "}
+                            <span className="text-teal-300 font-semibold">
+                              {formatMetricPercent(stats?.after_learning, 1)}
+                            </span>
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            {formatSignedDelta(stats?.difference, " pp", 1)}
+                          </p>
+                        </div>
+                      </div>
                     ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
+                  </div>
+                </div>
+              )}
+
+              {regressionList.length > 0 && (
+                <p className="text-xs text-amber-300">
+                  Regressed scenarios: {regressionList.join(", ")}
+                </p>
+              )}
+            </div>
+          );
+        })()}
 
         {optimizeStatusMsg && (
           <div className="rounded-lg bg-teal-950/30 border border-teal-500/30 px-3.5 py-2.5 text-xs text-teal-200">
@@ -1078,9 +1361,9 @@ function Evaluation({ userId = "demo_user" }) {
 
       {/* ─── 5. Evaluation Architecture Information ───────────────────────── */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 sm:p-6 text-xs text-slate-400 space-y-2">
-        <h3 className="text-sm font-semibold text-slate-300">
+        <h2 className="text-sm font-semibold text-slate-300">
           Evaluation Architecture Notice
-        </h3>
+        </h2>
         <ul className="list-disc list-inside space-y-1 leading-relaxed">
           <li>
             <strong className="text-slate-300">Offline Retrieval Benchmarking:</strong>{" "}

@@ -27,6 +27,111 @@ export function buildApiHeaders(extraHeaders = {}) {
   return headers;
 }
 
+function safeJsonStringify(value) {
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized && serialized !== "{}" && serialized !== "[]"
+      ? serialized
+      : "";
+  } catch {
+    return "";
+  }
+}
+
+function formatErrorDetail(detail) {
+  if (typeof detail === "string") {
+    return detail.trim();
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object") {
+          return (
+            formatErrorDetail(item.msg) ||
+            formatErrorDetail(item.message) ||
+            formatErrorDetail(item.detail) ||
+            safeJsonStringify(item)
+          );
+        }
+        if (item !== null && item !== undefined) return String(item);
+        return "";
+      })
+      .filter(Boolean);
+    return parts.join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    return (
+      formatErrorDetail(detail.message) ||
+      formatErrorDetail(detail.detail) ||
+      formatErrorDetail(detail.msg) ||
+      safeJsonStringify(detail)
+    );
+  }
+  if (typeof detail === "number" || typeof detail === "boolean") {
+    return String(detail);
+  }
+  return "";
+}
+
+/**
+ * Safely extracts a human-readable error message from a failed Fetch Response.
+ * Never throws on non-JSON or empty response bodies.
+ */
+export async function parseApiError(res, fallback = "Request failed.") {
+  const defaultMsg =
+    fallback ||
+    (res && typeof res.status === "number"
+      ? `Backend returned status ${res.status}`
+      : "Request failed.");
+
+  if (!res) return defaultMsg;
+
+  let rawText = "";
+  let parsed = null;
+
+  if (typeof res.text === "function") {
+    try {
+      rawText = await res.text();
+    } catch {
+      rawText = "";
+    }
+    if (rawText && rawText.trim()) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+  } else if (typeof res.json === "function") {
+    try {
+      parsed = await res.json();
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (parsed !== null && parsed !== undefined) {
+    if (typeof parsed === "string" && parsed.trim()) {
+      return parsed.trim();
+    }
+    if (typeof parsed === "object") {
+      const extracted =
+        formatErrorDetail(parsed.detail) ||
+        formatErrorDetail(parsed.message) ||
+        formatErrorDetail(parsed.error);
+      if (extracted) return extracted;
+    }
+  }
+
+  const trimmedText = typeof rawText === "string" ? rawText.trim() : "";
+  if (trimmedText && !trimmedText.startsWith("<")) {
+    return trimmedText.slice(0, 300);
+  }
+
+  return defaultMsg;
+}
+
 /**
  * Builds a full backend API URL from an endpoint path.
  */

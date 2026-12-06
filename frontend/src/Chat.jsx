@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { API_ENDPOINTS, buildApiHeaders } from "./api";
+import { API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
 import { incrementCompletedInteractions } from "./interactions";
 
 const ToastContext = createContext(null);
@@ -248,6 +248,80 @@ function getSessionStorageKey(userId) {
   return `agent_active_session_id_${userId || "demo_user"}`;
 }
 
+function getChatPrefsStorageKey(userId) {
+  return `agent_chat_prefs_${userId || "demo_user"}`;
+}
+
+function getInitialChatPrefs(userId) {
+  const storageKey = getChatPrefsStorageKey(userId);
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) {
+      return { useRag: true, useMemory: true };
+    }
+    const parsed = JSON.parse(raw);
+    return {
+      useRag: typeof parsed?.useRag === "boolean" ? parsed.useRag : true,
+      useMemory: typeof parsed?.useMemory === "boolean" ? parsed.useMemory : true,
+    };
+  } catch {
+    return { useRag: true, useMemory: true };
+  }
+}
+
+function saveChatPrefs(userId, prefs) {
+  const storageKey = getChatPrefsStorageKey(userId);
+  try {
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify({
+        useRag: Boolean(prefs?.useRag),
+        useMemory: Boolean(prefs?.useMemory),
+      })
+    );
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+function formatLatencyMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) {
+    return `${Math.round(ms)} ms`;
+  }
+  return `${(ms / 1000).toFixed(2)} s`;
+}
+
+function formatSessionLabel(sessionId) {
+  if (!sessionId || typeof sessionId !== "string") return "Untitled Session";
+  if (sessionId.length <= 20) return sessionId;
+  return `${sessionId.slice(0, 12)}…${sessionId.slice(-6)}`;
+}
+
+function formatSessionTimestamp(dateValue) {
+  if (!dateValue) return "";
+  try {
+    const date = dateValue instanceof Date ? dateValue : new Date(dateValue);
+    if (isNaN(date.getTime())) return "";
+    return date.toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function persistActiveSessionId(userId, nextSessionId) {
+  try {
+    localStorage.setItem(getSessionStorageKey(userId), nextSessionId);
+  } catch {
+    // Ignore storage failures
+  }
+}
+
 function getInitialSessionId(userId) {
   const storageKey = getSessionStorageKey(userId);
   try {
@@ -444,7 +518,7 @@ function RetrievalMetadata({
               <ul className="space-y-1 list-disc list-inside text-xs text-slate-300">
                 {safeGuidance.map((guideline, i) => (
                   <li
-                    key={i}
+                    key={`${guideline}-${i}`}
                     className="leading-relaxed break-words [overflow-wrap:anywhere]"
                   >
                     {guideline}
@@ -462,7 +536,7 @@ function RetrievalMetadata({
               <ul className="space-y-1 list-disc list-inside text-xs text-slate-300">
                 {safeMemories.map((memText, i) => (
                   <li
-                    key={i}
+                    key={`${memText}-${i}`}
                     className="leading-relaxed break-words [overflow-wrap:anywhere]"
                   >
                     {memText}
@@ -480,7 +554,7 @@ function RetrievalMetadata({
               <ul className="space-y-1 list-disc list-inside text-xs text-slate-300">
                 {safeRagChunks.map((chunkText, i) => (
                   <li
-                    key={i}
+                    key={`${chunkText}-${i}`}
                     className="leading-relaxed break-words [overflow-wrap:anywhere]"
                   >
                     {chunkText}
@@ -500,7 +574,12 @@ function Chat({
   isActive = true,
   onInteractionCompleted,
 }) {
+  const [prevUserId, setPrevUserId] = useState(userId);
   const [sessionId, setSessionId] = useState(() => getInitialSessionId(userId));
+  const [useRag, setUseRag] = useState(() => getInitialChatPrefs(userId).useRag);
+  const [useMemory, setUseMemory] = useState(
+    () => getInitialChatPrefs(userId).useMemory
+  );
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -511,6 +590,18 @@ function Chat({
   const [showClearModal, setShowClearModal] = useState(false);
   const [toast, setToast] = useState(null);
   const [expandedMetaIndices, setExpandedMetaIndices] = useState({});
+
+  // Session browser & session management state
+  const [showSessionsPanel, setShowSessionsPanel] = useState(false);
+  const [sessions, setSessions] = useState([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionsError, setSessionsError] = useState(null);
+  const [sessionsTrigger, setSessionsTrigger] = useState(0);
+  const [sessionMessagesLoading, setSessionMessagesLoading] = useState(false);
+  const [sessionToDelete, setSessionToDelete] = useState(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+  const [sessionDeleteError, setSessionDeleteError] = useState(null);
+  const [pendingDraftAction, setPendingDraftAction] = useState(null);
 
   const messagesEndRef = useRef(null);
   const copyTimeoutRef = useRef(null);
@@ -523,6 +614,37 @@ function Chat({
   const inputRef = useRef(null);
   const abortControllerRef = useRef(null);
   const isMountedRef = useRef(true);
+  const activeSessionKeyRef = useRef(`${userId}:${sessionId}`);
+  const activeUserIdRef = useRef(userId);
+
+  if (userId !== prevUserId) {
+    const nextPrefs = getInitialChatPrefs(userId);
+    setPrevUserId(userId);
+    setSessionId(getInitialSessionId(userId));
+    setUseRag(nextPrefs.useRag);
+    setUseMemory(nextPrefs.useMemory);
+    setMessage("");
+    setMessages([]);
+    setLoading(false);
+    setError(null);
+    setCopiedIndex(null);
+    setCopyErrorIndex(null);
+    setShowClearModal(false);
+    setExpandedMetaIndices({});
+    setSessions([]);
+    setSessionsLoading(true);
+    setSessionsError(null);
+    setSessionMessagesLoading(false);
+    setSessionToDelete(null);
+    setDeletingSession(false);
+    setSessionDeleteError(null);
+    setPendingDraftAction(null);
+  }
+
+  useEffect(() => {
+    activeSessionKeyRef.current = `${userId}:${sessionId}`;
+    activeUserIdRef.current = userId;
+  }, [userId, sessionId]);
 
   const scrollToBottom = (behavior = "smooth") => {
     messagesEndRef.current?.scrollIntoView({ behavior });
@@ -536,10 +658,68 @@ function Chat({
 
   useEffect(() => {
     let ignore = false;
+    const requestUserId = userId;
+    async function loadUserSessions() {
+      setSessionsLoading(true);
+      setSessionsError(null);
+      try {
+        const res = await fetch(API_ENDPOINTS.sessions(requestUserId));
+        if (ignore || !isMountedRef.current) return;
+        if (!res.ok) {
+          const detail = await parseApiError(
+            res,
+            `Failed to load conversation sessions (${res.status})`
+          );
+          if (!ignore && isMountedRef.current) {
+            setSessionsError(detail);
+            setSessions([]);
+          }
+          return;
+        }
+        const data = await res.json();
+        if (!ignore && isMountedRef.current) {
+          setSessions(Array.isArray(data?.sessions) ? data.sessions : []);
+          setSessionsError(null);
+        }
+      } catch (err) {
+        if (!ignore && isMountedRef.current) {
+          setSessionsError(
+            err?.message && !err.message.toLowerCase().includes("failed to fetch")
+              ? err.message
+              : "Unable to load conversation history right now."
+          );
+          setSessions([]);
+        }
+      } finally {
+        if (!ignore && isMountedRef.current) {
+          setSessionsLoading(false);
+        }
+      }
+    }
+    if (userId) {
+      loadUserSessions();
+    }
+    return () => {
+      ignore = true;
+    };
+  }, [userId, sessionsTrigger]);
+
+  useEffect(() => {
+    let ignore = false;
     async function loadPersistedSession() {
+      setSessionMessagesLoading(true);
       try {
         const res = await fetch(API_ENDPOINTS.session(userId, sessionId));
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (!ignore && res.status !== 404) {
+            const detail = await parseApiError(
+              res,
+              `Failed to restore chat session (${res.status})`
+            );
+            setError(detail);
+          }
+          return;
+        }
         const data = await res.json();
         if (!ignore && Array.isArray(data.messages) && data.messages.length > 0) {
           setMessages((prev) =>
@@ -559,6 +739,10 @@ function Chat({
         }
       } catch {
         // Backend offline; keep clean empty state
+      } finally {
+        if (!ignore && isMountedRef.current) {
+          setSessionMessagesLoading(false);
+        }
       }
     }
     if (userId && sessionId) {
@@ -566,6 +750,10 @@ function Chat({
     }
     return () => {
       ignore = true;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
     };
   }, [userId, sessionId]);
 
@@ -603,9 +791,12 @@ function Chat({
     setToast(null);
   }, []);
 
+  const activeModalOpen =
+    showClearModal || Boolean(sessionToDelete) || Boolean(pendingDraftAction);
+
   // Modal focus management: focus into dialog on open, restore focus on close
   useEffect(() => {
-    if (showClearModal) {
+    if (activeModalOpen) {
       previouslyFocusedElementRef.current = document.activeElement;
       const timer = setTimeout(() => {
         cancelButtonRef.current?.focus();
@@ -622,15 +813,22 @@ function Chat({
         }
       }, 0);
     }
-  }, [showClearModal]);
+  }, [activeModalOpen]);
 
   // Modal keyboard navigation: Escape to close, Tab focus trapping
   useEffect(() => {
-    if (!showClearModal) return;
+    if (!activeModalOpen) return;
 
     const handleKeyDown = (e) => {
       if (e.key === "Escape") {
-        setShowClearModal(false);
+        if (sessionToDelete && !deletingSession) {
+          setSessionToDelete(null);
+          setSessionDeleteError(null);
+        } else if (pendingDraftAction) {
+          setPendingDraftAction(null);
+        } else if (showClearModal) {
+          setShowClearModal(false);
+        }
         return;
       }
 
@@ -670,7 +868,131 @@ function Chat({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [showClearModal]);
+  }, [activeModalOpen, showClearModal, sessionToDelete, deletingSession, pendingDraftAction]);
+
+  const performSessionSwitch = useCallback(
+    (targetSessionId, { clearDraft = true } = {}) => {
+      if (copyTimeoutRef.current) {
+        clearTimeout(copyTimeoutRef.current);
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      activeSessionKeyRef.current = `${userId}:${targetSessionId}`;
+      persistActiveSessionId(userId, targetSessionId);
+      setLoading(false);
+      if (clearDraft) {
+        setMessage("");
+      }
+      setMessages([]);
+      setCopiedIndex(null);
+      setCopyErrorIndex(null);
+      setExpandedMetaIndices({});
+      setError(null);
+      setSessionId(targetSessionId);
+    },
+    [userId]
+  );
+
+  const handleSelectSession = (targetSessionId) => {
+    if (!targetSessionId || targetSessionId === sessionId) return;
+    if (message.trim().length > 0) {
+      setPendingDraftAction({ type: "switch", sessionId: targetSessionId });
+      return;
+    }
+    performSessionSwitch(targetSessionId, { clearDraft: true });
+  };
+
+  const handleRequestNewChat = () => {
+    if (message.trim().length > 0) {
+      setPendingDraftAction({ type: "new_chat" });
+      return;
+    }
+    const nextSession = generateSessionId();
+    performSessionSwitch(nextSession, { clearDraft: true });
+    showToast("Started a new chat session", "info");
+  };
+
+  const handleCancelDraftAction = () => {
+    setPendingDraftAction(null);
+  };
+
+  const handleConfirmDraftAction = () => {
+    if (!pendingDraftAction) return;
+    const action = pendingDraftAction;
+    setPendingDraftAction(null);
+    if (action.type === "new_chat") {
+      performSessionSwitch(generateSessionId(), { clearDraft: true });
+      showToast("Started a new chat session", "info");
+    } else if (action.type === "switch" && action.sessionId) {
+      performSessionSwitch(action.sessionId, { clearDraft: true });
+    }
+  };
+
+  const handleCancelDeleteSession = () => {
+    if (deletingSession) return;
+    setSessionToDelete(null);
+    setSessionDeleteError(null);
+  };
+
+  const handleConfirmDeleteSession = async () => {
+    if (!sessionToDelete || deletingSession) return;
+    const targetId = sessionToDelete.session_id;
+    const requestUserId = userId;
+    setDeletingSession(true);
+    setSessionDeleteError(null);
+
+    try {
+      const res = await fetch(API_ENDPOINTS.session(requestUserId, targetId), {
+        method: "DELETE",
+        headers: buildApiHeaders(),
+      });
+      if (!isMountedRef.current || activeUserIdRef.current !== requestUserId) {
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(
+          await parseApiError(res, `Failed to delete session (${res.status})`)
+        );
+      }
+      const data = await res.json();
+      if (!isMountedRef.current || activeUserIdRef.current !== requestUserId) {
+        return;
+      }
+      if (data?.success === false) {
+        throw new Error(
+          "Session could not be deleted (it may already be removed or not yet persisted)."
+        );
+      }
+
+      const remainingSessions = sessions.filter((s) => s.session_id !== targetId);
+      setSessions(remainingSessions);
+      setSessionToDelete(null);
+      setSessionDeleteError(null);
+
+      if (targetId === sessionId) {
+        if (remainingSessions.length > 0) {
+          performSessionSwitch(remainingSessions[0].session_id, {
+            clearDraft: true,
+          });
+        } else {
+          performSessionSwitch(generateSessionId(), { clearDraft: true });
+        }
+      }
+      showToast("Conversation session deleted.", "success");
+    } catch (err) {
+      if (isMountedRef.current && activeUserIdRef.current === requestUserId) {
+        setSessionDeleteError(
+          err?.message || "Failed to delete conversation session."
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setDeletingSession(false);
+      }
+    }
+  };
 
   const handleCancelClear = () => {
     setShowClearModal(false);
@@ -679,6 +1001,10 @@ function Chat({
   const handleConfirmClear = () => {
     if (copyTimeoutRef.current) {
       clearTimeout(copyTimeoutRef.current);
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
     const nextSession = generateSessionId();
     try {
@@ -695,6 +1021,29 @@ function Chat({
     setLoading(false);
     setShowClearModal(false);
     showToast("Started a new conversation session", "info");
+  };
+
+  const handleToggleRag = () => {
+    const next = !useRag;
+    setUseRag(next);
+    saveChatPrefs(userId, { useRag: next, useMemory });
+  };
+
+  const handleToggleMemory = () => {
+    const next = !useMemory;
+    setUseMemory(next);
+    saveChatPrefs(userId, { useRag, useMemory: next });
+  };
+
+  const handleStopGenerating = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setLoading(false);
+    setError(null);
+    showToast("Response generation stopped.", "info");
+    inputRef.current?.focus();
   };
 
   const handleCopy = async (index, textToCopy) => {
@@ -752,6 +1101,14 @@ function Chat({
     if (!message.trim() || loading) return;
 
     const userMessage = message.trim();
+    const requestUserId = userId;
+    const requestSessionKey = `${requestUserId}:${sessionId}`;
+    const requestUseRag = useRag;
+    const requestUseMemory = useMemory;
+    const requestStartedAt =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
     setError(null);
 
     const userTimestamp = new Date().toISOString();
@@ -782,39 +1139,52 @@ function Chat({
         }),
         signal: controller.signal,
         body: JSON.stringify({
-          user_id: userId,
+          user_id: requestUserId,
           session_id: sessionId,
           message: userMessage,
+          use_rag: requestUseRag,
+          use_memory: requestUseMemory,
         }),
       });
 
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        activeSessionKeyRef.current !== requestSessionKey
+      ) {
+        return;
+      }
+
       if (!response.ok) {
-        let errorDetail = `Backend returned status ${response.status} (${response.statusText})`;
-        try {
-          const errData = await response.json();
-          if (errData?.detail) {
-            errorDetail =
-              typeof errData.detail === "string"
-                ? errData.detail
-                : JSON.stringify(errData.detail);
-          }
-        } catch {
-          // Ignore JSON parsing errors for error response
-        }
-        throw new Error(errorDetail);
+        throw new Error(
+          await parseApiError(
+            response,
+            `Backend returned status ${response.status} (${response.statusText})`
+          )
+        );
       }
 
       const data = await response.json();
 
-      if (!isMountedRef.current || controller.signal.aborted) {
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        activeSessionKeyRef.current !== requestSessionKey
+      ) {
         return;
       }
 
+      const elapsedNow =
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now();
+      const clientLatencyMs = Math.max(0, Math.round(elapsedNow - requestStartedAt));
+
       // Safely persist completed interaction count for the active user
       if (onInteractionCompleted) {
-        onInteractionCompleted(userId);
+        onInteractionCompleted(requestUserId);
       } else {
-        incrementCompletedInteractions(userId);
+        incrementCompletedInteractions(requestUserId);
       }
 
       const assistantTimestamp = new Date().toISOString();
@@ -834,14 +1204,23 @@ function Chat({
           feedbackLoading: false,
           feedbackError: null,
           createdAt: assistantTimestamp,
+          clientLatencyMs,
+          backendLatencyMs:
+            typeof data?.latency_ms === "number" ? data.latency_ms : null,
           memoriesUsed: assistantMeta.memoriesUsed,
           ragChunksUsed: assistantMeta.ragChunksUsed,
           appliedGuidance: assistantMeta.appliedGuidance,
           memoryExtracted: assistantMeta.memoryExtracted,
         },
       ]);
+      setSessionsTrigger((n) => n + 1);
     } catch (err) {
-      if (err?.name === "AbortError" || !isMountedRef.current || controller.signal.aborted) {
+      if (
+        err?.name === "AbortError" ||
+        controller.signal.aborted ||
+        !isMountedRef.current ||
+        activeSessionKeyRef.current !== requestSessionKey
+      ) {
         return;
       }
       console.error("Chat error:", err);
@@ -855,7 +1234,11 @@ function Chat({
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
-      if (isMountedRef.current) {
+      if (
+        isMountedRef.current &&
+        activeSessionKeyRef.current === requestSessionKey &&
+        !controller.signal.aborted
+      ) {
         setLoading(false);
       }
     }
@@ -903,6 +1286,7 @@ function Chat({
 
     const rating = targetMsg.pendingFeedback;
     const comment = (targetMsg.feedbackComment || "").trim();
+    const requestSessionKey = `${userId}:${sessionId}`;
 
     setMessages((prev) =>
       prev.map((msg, i) =>
@@ -927,19 +1311,14 @@ function Chat({
         }),
       });
 
+      if (
+        !isMountedRef.current ||
+        activeSessionKeyRef.current !== requestSessionKey
+      ) {
+        return;
+      }
+
       if (!res.ok) {
-        let errorDetail = `Backend returned status ${res.status}`;
-        try {
-          const errData = await res.json();
-          if (errData?.detail) {
-            errorDetail =
-              typeof errData.detail === "string"
-                ? errData.detail
-                : JSON.stringify(errData.detail);
-          }
-        } catch {
-          // Ignore JSON parse error
-        }
         if (res.status === 409) {
           setMessages((prev) =>
             prev.map((msg, i) =>
@@ -957,7 +1336,9 @@ function Chat({
           showToast("Feedback already recorded for this response", "info");
           return;
         }
-        throw new Error(errorDetail);
+        throw new Error(
+          await parseApiError(res, `Backend returned status ${res.status}`)
+        );
       }
 
       setMessages((prev) =>
@@ -976,6 +1357,12 @@ function Chat({
       );
       showToast("Feedback recorded! Thank you for helping the agent improve.", "success");
     } catch (err) {
+      if (
+        !isMountedRef.current ||
+        activeSessionKeyRef.current !== requestSessionKey
+      ) {
+        return;
+      }
       let errorMsg = err.message || "Failed to submit feedback.";
       if (err.message && err.message.toLowerCase().includes("failed to fetch")) {
         errorMsg = "Cannot connect to backend to record feedback.";
@@ -1000,8 +1387,8 @@ function Chat({
     <ToastContext.Provider value={showToast}>
       <div
         className="max-w-5xl mx-auto flex flex-col h-[calc(100dvh-6.25rem)] md:h-[calc(100dvh-3.5rem)] lg:h-[calc(100dvh-4.25rem)] min-h-[420px]"
-        inert={showClearModal ? "" : undefined}
-        aria-hidden={showClearModal ? "true" : undefined}
+        inert={activeModalOpen}
+        aria-hidden={activeModalOpen ? "true" : undefined}
       >
         <div className="shrink-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 mb-4 sm:mb-6">
           <div className="min-w-0">
@@ -1016,47 +1403,222 @@ function Chat({
             </div>
           </div>
 
-          <button
-            ref={clearButtonRef}
-            type="button"
-            onClick={() => setShowClearModal(true)}
-            disabled={messages.length === 0 || loading}
-            title={
-              messages.length === 0
-                ? "No messages to clear"
-                : loading
-                ? "Cannot clear while agent is responding"
-                : "Clear current conversation"
-            }
-            aria-label="Clear chat conversation"
-            className="shrink-0 self-start sm:self-auto px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-2 border transition-colors bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border-slate-800 hover:border-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <svg
-              className="w-4 h-4 text-slate-400"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              aria-hidden="true"
+          <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setShowSessionsPanel((prev) => !prev)}
+              aria-expanded={showSessionsPanel}
+              aria-controls="chat-sessions-panel"
+              aria-label="Toggle conversation sessions"
+              className={`px-3 py-2 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-1.5 border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 ${
+                showSessionsPanel
+                  ? "bg-teal-500/15 border-teal-500/40 text-teal-300 hover:bg-teal-500/20"
+                  : "bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border-slate-800 hover:border-slate-700"
+              }`}
             >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth="2"
-                d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-              />
-            </svg>
-            <span>Clear Chat</span>
-          </button>
+              <span>
+                Sessions{sessions.length > 0 ? ` (${sessions.length})` : ""}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRequestNewChat}
+              aria-label="Start new chat session"
+              className="px-3 py-2 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-1.5 border transition-colors bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border-slate-800 hover:border-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+            >
+              <span>New Chat</span>
+            </button>
+
+            <button
+              ref={clearButtonRef}
+              type="button"
+              onClick={() => setShowClearModal(true)}
+              disabled={messages.length === 0 || loading}
+              title={
+                messages.length === 0
+                  ? "No messages to clear"
+                  : loading
+                  ? "Cannot clear while agent is responding"
+                  : "Clear current conversation"
+              }
+              aria-label="Clear chat conversation"
+              className="px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-2 border transition-colors bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border-slate-800 hover:border-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <svg
+                className="w-4 h-4 text-slate-400"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                aria-hidden="true"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth="2"
+                  d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
+                />
+              </svg>
+              <span>Clear Chat</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex-1 min-h-0 bg-slate-900 border border-slate-800 rounded-xl p-3 sm:p-5 lg:p-6 flex flex-col">
-          {/* Messages List */}
-          <div className="flex-1 min-h-0 space-y-3 sm:space-y-4 overflow-y-auto">
-            {messages.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-slate-500 text-center px-4 text-sm sm:text-base">
-                Start a conversation with your agent...
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 sm:gap-4">
+          {/* Session History Browser Panel */}
+          {showSessionsPanel && (
+            <aside
+              id="chat-sessions-panel"
+              aria-label="Conversation sessions"
+              className="w-full lg:w-72 shrink-0 max-h-56 lg:max-h-none bg-slate-900 border border-slate-800 rounded-xl p-3 flex flex-col min-h-0"
+            >
+              <div className="shrink-0 flex items-center justify-between gap-2 pb-2.5 mb-2.5 border-b border-slate-800">
+                <div className="min-w-0">
+                  <h2 className="text-xs sm:text-sm font-semibold text-slate-200 truncate">
+                    Session History ({userId})
+                  </h2>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setSessionsTrigger((n) => n + 1)}
+                    disabled={sessionsLoading}
+                    aria-label="Refresh sessions"
+                    className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+                  >
+                    {sessionsLoading ? "Loading..." : "Refresh"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSessionsPanel(false)}
+                    aria-label="Close sessions panel"
+                    className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white border border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
-            ) : (
+
+              {!sessionsLoading &&
+                !sessionsError &&
+                !sessions.some((s) => s.session_id === sessionId) && (
+                  <p className="shrink-0 mb-2 px-2.5 py-1.5 rounded-lg bg-slate-800/60 border border-slate-700/60 text-[11px] text-slate-400">
+                    Current chat is unsaved — send a message to save it.
+                  </p>
+                )}
+
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
+                {sessionsLoading ? (
+                  <div className="py-4 text-center text-xs text-slate-400">
+                    Loading sessions...
+                  </div>
+                ) : sessionsError ? (
+                  <div className="rounded-lg bg-rose-950/30 border border-rose-800/40 p-2.5 text-xs text-rose-300 space-y-2">
+                    <p>{sessionsError}</p>
+                    <button
+                      type="button"
+                      onClick={() => setSessionsTrigger((n) => n + 1)}
+                      className="px-2.5 py-1 rounded bg-rose-900/50 hover:bg-rose-900 border border-rose-700/60 text-rose-100 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                    >
+                      Retry Loading Sessions
+                    </button>
+                  </div>
+                ) : sessions.length === 0 ? (
+                  <p className="py-4 text-center text-xs text-slate-500">
+                    No saved sessions yet for {userId}.
+                  </p>
+                ) : (
+                  sessions.map((s) => {
+                    const isCurrent = s.session_id === sessionId;
+                    const updatedLabel = formatSessionTimestamp(
+                      s.updated_at || s.created_at
+                    );
+                    const countLabel =
+                      typeof s.message_count === "number"
+                        ? `${s.message_count} ${
+                            s.message_count === 1 ? "message" : "messages"
+                          }`
+                        : null;
+
+                    return (
+                      <div
+                        key={s.session_id}
+                        data-testid={`session-item-${s.session_id}`}
+                        className={`rounded-lg border p-2 flex items-start justify-between gap-2 transition-colors ${
+                          isCurrent
+                            ? "bg-teal-500/10 border-teal-500/40"
+                            : "bg-slate-800/60 border-slate-700/70 hover:border-slate-600"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleSelectSession(s.session_id)}
+                          aria-label={`Select session ${s.session_id}`}
+                          aria-current={isCurrent ? "true" : undefined}
+                          title={s.session_id}
+                          className="flex-1 min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 rounded"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-medium text-slate-100 font-mono truncate">
+                              {formatSessionLabel(s.session_id)}
+                            </span>
+                            {isCurrent && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 border border-teal-500/30 font-semibold">
+                                Active
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2">
+                            {countLabel && <span>{countLabel}</span>}
+                            {updatedLabel && <span>{updatedLabel}</span>}
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSessionToDelete(s);
+                            setSessionDeleteError(null);
+                          }}
+                          aria-label={`Delete session ${s.session_id}`}
+                          title={`Delete session ${s.session_id}`}
+                          className="shrink-0 p-1.5 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                        >
+                          <svg
+                            className="w-3.5 h-3.5"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                            aria-hidden="true"
+                          >
+                            <path
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              strokeWidth="2"
+                              d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
+                            />
+                          </svg>
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </aside>
+          )}
+
+          <div className="flex-1 min-w-0 min-h-0 bg-slate-900 border border-slate-800 rounded-xl p-3 sm:p-5 lg:p-6 flex flex-col">
+            {/* Messages List */}
+            <div className="flex-1 min-h-0 space-y-3 sm:space-y-4 overflow-y-auto">
+              {sessionMessagesLoading && messages.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-slate-400 text-center px-4 text-sm sm:text-base">
+                  Loading conversation...
+                </div>
+              ) : messages.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-slate-500 text-center px-4 text-sm sm:text-base">
+                  Start a conversation with your agent...
+                </div>
+              ) : (
               messages.map((msg, index) => {
                 const rawTimestamp =
                   msg.createdAt || msg.timestamp || msg.created_at || msg.time;
@@ -1064,18 +1626,41 @@ function Chat({
 
                 return (
                   <div
-                    key={index}
+                    key={
+                      msg.interactionId ||
+                      `${msg.role}-${rawTimestamp || index}-${index}`
+                    }
                     className="bg-slate-800 rounded-lg p-3.5 sm:p-4 min-w-0 max-w-full"
                   >
-                    <div className="flex items-center justify-between gap-2 mb-1.5 text-xs sm:text-sm text-slate-400">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5 text-xs sm:text-sm text-slate-400">
                       <span className="font-medium truncate">
                         {msg.role === "user" ? "You" : "Agent"}
                       </span>
-                      {formattedTime && (
-                        <span className="text-[11px] sm:text-xs text-slate-500 font-normal shrink-0 whitespace-nowrap">
-                          {formattedTime}
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {msg.role === "assistant" &&
+                          typeof msg.clientLatencyMs === "number" && (
+                            <span
+                              data-testid="chat-response-latency"
+                              className="text-[11px] sm:text-xs text-slate-400 bg-slate-900/70 border border-slate-700/70 rounded px-1.5 py-0.5 font-normal shrink-0 whitespace-nowrap"
+                              title={`Client round-trip time: ${formatLatencyMs(
+                                msg.clientLatencyMs
+                              )}${
+                                typeof msg.backendLatencyMs === "number"
+                                  ? ` | Backend processing: ${formatLatencyMs(
+                                      msg.backendLatencyMs
+                                    )}`
+                                  : ""
+                              }`}
+                            >
+                              Response time: {formatLatencyMs(msg.clientLatencyMs)}
+                            </span>
+                          )}
+                        {formattedTime && (
+                          <span className="text-[11px] sm:text-xs text-slate-500 font-normal shrink-0 whitespace-nowrap">
+                            {formattedTime}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     {msg.role === "assistant" ? (
@@ -1423,7 +2008,58 @@ function Chat({
 
         {/* Input Bar */}
         <div className="shrink-0 mt-3 sm:mt-4 pt-3 border-t border-slate-800/70">
-          <div className="flex items-end gap-2 sm:gap-3">
+          {/* Retrieval Context Controls */}
+          <div
+            className="flex flex-wrap items-center gap-2 mb-2"
+            role="group"
+            aria-label="Response context controls"
+          >
+            <button
+              type="button"
+              onClick={handleToggleRag}
+              aria-pressed={useRag}
+              title="Search uploaded documents and knowledge base context before answering"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${
+                useRag
+                  ? "bg-teal-500/15 border-teal-500/40 text-teal-300 hover:bg-teal-500/20"
+                  : "bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200 hover:border-slate-600"
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  useRag ? "bg-teal-400" : "bg-slate-500"
+                }`}
+                aria-hidden="true"
+              />
+              <span>Knowledge Docs (RAG): {useRag ? "On" : "Off"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleMemory}
+              aria-pressed={useMemory}
+              title="Recall saved user memories and past preferences when answering"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${
+                useMemory
+                  ? "bg-teal-500/15 border-teal-500/40 text-teal-300 hover:bg-teal-500/20"
+                  : "bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200 hover:border-slate-600"
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  useMemory ? "bg-teal-400" : "bg-slate-500"
+                }`}
+                aria-hidden="true"
+              />
+              <span>Memory Context: {useMemory ? "On" : "Off"}</span>
+            </button>
+
+            <span className="hidden sm:inline text-[11px] text-slate-500">
+              Controls what context the agent uses for your next reply
+            </span>
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-end gap-2 sm:gap-3">
             <textarea
               ref={inputRef}
               value={message}
@@ -1444,48 +2080,66 @@ function Chat({
                   : "Ask your agent something..."
               }
               aria-label="Chat message input"
-              className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2.5 sm:px-4 sm:py-3 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent disabled:opacity-60 disabled:cursor-not-allowed text-white placeholder-slate-500 text-sm sm:text-base resize-none min-h-[44px] sm:min-h-[48px] max-h-36 leading-relaxed"
+              className="flex-1 min-w-[160px] bg-slate-800 border border-slate-700 rounded-lg px-3 py-2.5 sm:px-4 sm:py-3 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent disabled:opacity-60 disabled:cursor-not-allowed text-white placeholder-slate-500 text-sm sm:text-base resize-none min-h-[44px] sm:min-h-[48px] max-h-36 leading-relaxed"
             />
 
-            <button
-              type="button"
-              onClick={sendMessage}
-              disabled={loading || !message.trim()}
-              aria-label="Send message"
-              className="h-[44px] sm:h-[48px] bg-teal-600 hover:bg-teal-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed px-4 sm:px-6 rounded-lg font-semibold flex items-center justify-center gap-2 transition-colors shrink-0 text-sm sm:text-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
-            >
-              {loading ? (
-                <>
-                  <svg
-                    className="animate-spin h-4 w-4 text-slate-400"
-                    viewBox="0 0 24 24"
-                    fill="none"
+            <div className="flex items-center justify-end gap-2 shrink-0 ml-auto">
+              {loading && (
+                <button
+                  type="button"
+                  onClick={handleStopGenerating}
+                  aria-label="Stop generating"
+                  className="h-[44px] sm:h-[48px] bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/50 text-amber-200 px-3 sm:px-4 rounded-lg font-medium flex items-center justify-center gap-1.5 transition-colors shrink-0 text-xs sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-sm bg-amber-300 shrink-0"
                     aria-hidden="true"
-                  >
-                    <circle
-                      className="opacity-25"
-                      cx="12"
-                      cy="12"
-                      r="10"
-                      stroke="currentColor"
-                      strokeWidth="4"
-                    ></circle>
-                    <path
-                      className="opacity-75"
-                      fill="currentColor"
-                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                    ></path>
-                  </svg>
-                  <span className="hidden sm:inline">Sending...</span>
-                </>
-              ) : (
-                <span>Send</span>
+                  />
+                  <span>Stop Generating</span>
+                </button>
               )}
-            </button>
+
+              <button
+                type="button"
+                onClick={sendMessage}
+                disabled={loading || !message.trim()}
+                aria-label="Send message"
+                className="h-[44px] sm:h-[48px] bg-teal-600 hover:bg-teal-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed px-4 sm:px-6 rounded-lg font-semibold flex items-center justify-center gap-2 transition-colors shrink-0 text-sm sm:text-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+              >
+                {loading ? (
+                  <>
+                    <svg
+                      className="animate-spin h-4 w-4 text-slate-400"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        className="opacity-25"
+                        cx="12"
+                        cy="12"
+                        r="10"
+                        stroke="currentColor"
+                        strokeWidth="4"
+                      ></circle>
+                      <path
+                        className="opacity-75"
+                        fill="currentColor"
+                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
+                      ></path>
+                    </svg>
+                    <span className="hidden sm:inline">Sending...</span>
+                  </>
+                ) : (
+                  <span>Send</span>
+                )}
+              </button>
+            </div>
           </div>
           <p className="hidden sm:block text-[11px] text-slate-500 mt-1.5">
             Press Enter to send, Shift + Enter for new line
           </p>
+        </div>
         </div>
       </div>
       </div>
@@ -1560,6 +2214,130 @@ function Chat({
                 className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-rose-600 hover:bg-rose-500 transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
               >
                 Clear Chat
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Session Confirmation Modal */}
+      {sessionToDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-session-dialog-title"
+          aria-describedby="delete-session-dialog-description"
+        >
+          <div
+            className="fixed inset-0"
+            onClick={handleCancelDeleteSession}
+            aria-hidden="true"
+          />
+
+          <div
+            ref={dialogRef}
+            className="relative w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-slate-900 border border-slate-700/80 rounded-xl p-5 sm:p-6 shadow-2xl z-10 modal-fade-in"
+          >
+            <h2
+              id="delete-session-dialog-title"
+              className="text-base sm:text-lg font-semibold text-white"
+            >
+              Delete Conversation Session?
+            </h2>
+            <p
+              id="delete-session-dialog-description"
+              className="text-xs sm:text-sm text-slate-400 mt-1.5 leading-relaxed"
+            >
+              This permanently removes session{" "}
+              <span className="font-mono text-slate-200 break-all">
+                {sessionToDelete.session_id}
+              </span>{" "}
+              and its messages from the server. Saved long-term user memories will not be deleted.
+            </p>
+
+            {sessionDeleteError && (
+              <p className="mt-3 text-xs text-rose-300 bg-rose-950/30 border border-rose-800/40 rounded-lg px-3 py-2">
+                {sessionDeleteError}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 sm:gap-3 mt-5 pt-4 border-t border-slate-800">
+              <button
+                ref={cancelButtonRef}
+                type="button"
+                onClick={handleCancelDeleteSession}
+                disabled={deletingSession}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700/80 border border-slate-700 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteSession}
+                disabled={deletingSession}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-rose-600 hover:bg-rose-500 disabled:opacity-50 transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+              >
+                {deletingSession ? "Deleting..." : "Delete Session"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unsaved Draft Warning Modal */}
+      {pendingDraftAction && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="draft-warning-dialog-title"
+          aria-describedby="draft-warning-dialog-description"
+        >
+          <div
+            className="fixed inset-0"
+            onClick={handleCancelDraftAction}
+            aria-hidden="true"
+          />
+
+          <div
+            ref={dialogRef}
+            className="relative w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-slate-900 border border-slate-700/80 rounded-xl p-5 sm:p-6 shadow-2xl z-10 modal-fade-in"
+          >
+            <h2
+              id="draft-warning-dialog-title"
+              className="text-base sm:text-lg font-semibold text-white"
+            >
+              Discard Unsent Draft?
+            </h2>
+            <p
+              id="draft-warning-dialog-description"
+              className="text-xs sm:text-sm text-slate-400 mt-1.5 leading-relaxed"
+            >
+              You have an unsent message in the chat input. Switching{" "}
+              {pendingDraftAction.type === "new_chat"
+                ? "to a new chat"
+                : "to another session"}{" "}
+              will discard this unsent draft.
+            </p>
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 sm:gap-3 mt-5 pt-4 border-t border-slate-800">
+              <button
+                ref={cancelButtonRef}
+                type="button"
+                onClick={handleCancelDraftAction}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700/80 border border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+              >
+                Keep Draft
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDraftAction}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-amber-600 hover:bg-amber-500 transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+              >
+                {pendingDraftAction.type === "new_chat"
+                  ? "Discard Draft & Start New"
+                  : "Discard Draft & Switch"}
               </button>
             </div>
           </div>

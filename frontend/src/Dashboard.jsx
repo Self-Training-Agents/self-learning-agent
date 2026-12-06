@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
-import { API_BASE_URL, API_ENDPOINTS } from "./api";
+import { API_BASE_URL, API_ENDPOINTS, parseApiError } from "./api";
 import { getCompletedInteractions } from "./interactions";
 
 function Dashboard({
@@ -9,6 +9,7 @@ function Dashboard({
   onRefreshInteractions,
   onNavigate,
 }) {
+  const [prevUserId, setPrevUserId] = useState(userId);
   const [backendStatus, setBackendStatus] = useState("checking");
   const [backendDetails, setBackendDetails] = useState(null);
   const [memories, setMemories] = useState([]);
@@ -17,6 +18,15 @@ function Dashboard({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+
+  if (userId !== prevUserId) {
+    setPrevUserId(userId);
+    setBackendStatus("checking");
+    setMemories([]);
+    setError(null);
+    setLearningError(null);
+    setLoading(true);
+  }
 
   const interactionCount =
     typeof propInteractionCount === "number"
@@ -38,7 +48,10 @@ function Dashboard({
           detailMsg = `Backend server is online and operational at ${API_BASE_URL}.`;
         } else {
           isOnline = false;
-          detailMsg = `Backend health returned HTTP status ${healthRes.status}.`;
+          detailMsg = await parseApiError(
+            healthRes,
+            `Backend health returned HTTP status ${healthRes.status}.`
+          );
         }
       } catch {
         isOnline = false;
@@ -63,6 +76,11 @@ function Dashboard({
           } catch {
             memErr = "Failed to parse memories response.";
           }
+        } else if (memResult.status === "fulfilled") {
+          memErr = await parseApiError(
+            memResult.value,
+            "Failed to load memories from backend."
+          );
         } else {
           memErr = "Failed to load memories from backend.";
         }
@@ -73,6 +91,11 @@ function Dashboard({
           } catch {
             learnErr = "Failed to parse learning history response.";
           }
+        } else if (learnResult.status === "fulfilled") {
+          learnErr = await parseApiError(
+            learnResult.value,
+            "Failed to load self-learning metrics from backend."
+          );
         } else {
           learnErr = "Failed to load self-learning metrics from backend.";
         }
@@ -134,17 +157,22 @@ function Dashboard({
   };
 
   // Derive learning metrics from live backend /learning/history response
+  const learningUnavailable =
+    backendStatus === "offline" || Boolean(learningError) || !learningData;
+  const memoriesUnavailable = backendStatus === "offline" || Boolean(error);
   const learningStats = learningData?.statistics || {};
   const activeGuidelines = Array.isArray(learningData?.active_guidance)
     ? learningData.active_guidance
     : [];
-  const totalInteractions = learningStats.total_interactions ?? 0;
-  const positiveFeedback = learningStats.positive_feedback ?? 0;
-  const negativeFeedback = learningStats.negative_feedback ?? 0;
-  const totalProposals = learningStats.total_proposals ?? 0;
-  const acceptedImprovements = learningStats.accepted_proposals ?? 0;
-  const rejectedImprovements = learningStats.rejected_proposals ?? 0;
-  const activeGuidelinesCount = learningStats.active_rules_count ?? activeGuidelines.length;
+  const totalInteractions = learningStats.total_interactions ?? null;
+  const positiveFeedback = learningStats.positive_feedback ?? null;
+  const negativeFeedback = learningStats.negative_feedback ?? null;
+  const totalProposals = learningStats.total_proposals ?? null;
+  const acceptedImprovements = learningStats.accepted_proposals ?? null;
+  const rejectedImprovements = learningStats.rejected_proposals ?? null;
+  const activeGuidelinesCount =
+    learningStats.active_rules_count ??
+    (Array.isArray(learningData?.active_guidance) ? activeGuidelines.length : null);
 
   // Derive memory refinements strictly when updated_at is later than created_at
   const totalRefinements = memories.filter((m) => {
@@ -157,6 +185,7 @@ function Dashboard({
   const activityEvents = [];
 
   memories.forEach((mem, index) => {
+    const memKey = mem.id ?? index;
     const created = parseDate(mem.created_at);
     const updated = parseDate(mem.updated_at);
     const recalled = parseDate(mem.last_used_at);
@@ -164,7 +193,7 @@ function Dashboard({
     // Initial creation event
     if (created) {
       activityEvents.push({
-        id: `mem-${index}-created`,
+        id: `mem-${memKey}-created`,
         date: created,
         typeLabel: "Knowledge Acquired",
         badgeStyle: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
@@ -178,7 +207,7 @@ function Dashboard({
     // Refinement event (only if updated later than created)
     if (created && updated && updated.getTime() > created.getTime()) {
       activityEvents.push({
-        id: `mem-${index}-updated`,
+        id: `mem-${memKey}-updated`,
         date: updated,
         typeLabel: "Memory Refined",
         badgeStyle: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
@@ -192,7 +221,7 @@ function Dashboard({
     // Latest recall event (if last_used_at exists)
     if (recalled) {
       activityEvents.push({
-        id: `mem-${index}-recalled`,
+        id: `mem-${memKey}-recalled`,
         date: recalled,
         typeLabel: "Latest Recall",
         badgeStyle: "bg-amber-500/15 text-amber-300 border-amber-500/30",
@@ -289,6 +318,7 @@ function Dashboard({
       </div>
 
       {/* ─── Dynamic Statistics Grid ───────────────────────────────────────── */}
+      <h2 className="sr-only">Key Performance Statistics</h2>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
         {/* 1. Total Interactions */}
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm flex flex-col justify-between">
@@ -300,7 +330,7 @@ function Dashboard({
               </span>
             </div>
             <h3 className="text-3xl font-bold mt-2 text-white">
-              {loading ? "..." : backendStatus === "offline" ? "—" : totalInteractions}
+              {loading ? "..." : learningUnavailable || totalInteractions === null ? "—" : totalInteractions}
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-2">
@@ -319,16 +349,18 @@ function Dashboard({
             </div>
             <div className="flex items-baseline gap-3 mt-2">
               <span className="text-2xl font-bold text-emerald-400">
-                {loading ? "..." : backendStatus === "offline" ? "—" : `+${positiveFeedback}`}
+                {loading ? "..." : learningUnavailable || positiveFeedback === null ? "—" : `+${positiveFeedback}`}
               </span>
               <span className="text-slate-600">/</span>
               <span className="text-2xl font-bold text-rose-400">
-                {loading ? "..." : backendStatus === "offline" ? "—" : `-${negativeFeedback}`}
+                {loading ? "..." : learningUnavailable || negativeFeedback === null ? "—" : `-${negativeFeedback}`}
               </span>
             </div>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Positive vs. negative feedback
+            {(learningUnavailable || positiveFeedback === null || negativeFeedback === null) && !loading
+              ? "Learning metrics unavailable"
+              : "Positive vs. negative feedback"}
           </p>
         </div>
 
@@ -342,11 +374,13 @@ function Dashboard({
               </span>
             </div>
             <h3 className="text-3xl font-bold mt-2 text-indigo-400">
-              {loading ? "..." : backendStatus === "offline" ? "—" : totalProposals}
+              {loading ? "..." : learningUnavailable || totalProposals === null ? "—" : totalProposals}
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Accepted: {acceptedImprovements} | Rejected: {rejectedImprovements}
+            {learningUnavailable && !loading
+              ? "Accepted: — | Rejected: —"
+              : `Accepted: ${acceptedImprovements ?? "—"} | Rejected: ${rejectedImprovements ?? "—"}`}
           </p>
         </div>
 
@@ -360,11 +394,13 @@ function Dashboard({
               </span>
             </div>
             <h3 className="text-3xl font-bold mt-2 text-teal-400">
-              {loading ? "..." : backendStatus === "offline" ? "—" : activeGuidelinesCount}
+              {loading ? "..." : learningUnavailable || activeGuidelinesCount === null ? "—" : activeGuidelinesCount}
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Memories ({userId}): {memories.length} | Refined: {totalRefinements}
+            {memoriesUnavailable && !loading
+              ? `Memories (${userId}): —`
+              : `Memories (${userId}): ${memories.length} | Refined: ${totalRefinements}`}
           </p>
         </div>
       </div>
@@ -409,7 +445,7 @@ function Dashboard({
           <ul className="space-y-2">
             {activeGuidelines.map((rule, idx) => (
               <li
-                key={idx}
+                key={typeof rule === "string" && rule ? `${rule}-${idx}` : idx}
                 className="rounded-lg bg-slate-800/60 border border-emerald-500/25 px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 flex items-start gap-2.5"
               >
                 <span className="mt-1 h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
@@ -441,9 +477,9 @@ function Dashboard({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
                 </svg>
               </div>
-              <h4 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
+              <h3 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
                 Chat with Agent
-              </h4>
+              </h3>
               <p className="text-xs text-slate-400 mt-1 line-clamp-2">
                 Converse with the agent and automatically build long-term memory context.
               </p>
@@ -464,9 +500,9 @@ function Dashboard({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
                 </svg>
               </div>
-              <h4 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
+              <h3 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
                 Memory Management
-              </h4>
+              </h3>
               <p className="text-xs text-slate-400 mt-1 line-clamp-2">
                 Search, filter, and inspect extracted personal preferences and facts.
               </p>
@@ -487,9 +523,9 @@ function Dashboard({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
               </div>
-              <h4 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
+              <h3 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
                 Learning History
-              </h4>
+              </h3>
               <p className="text-xs text-slate-400 mt-1 line-clamp-2">
                 Trace chronological memory acquisition, updates, and utilization rates.
               </p>
@@ -510,9 +546,9 @@ function Dashboard({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
                 </svg>
               </div>
-              <h4 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
+              <h3 className="font-semibold text-sm text-slate-200 group-hover:text-teal-400 transition-colors">
                 Evaluation Benchmarks
-              </h4>
+              </h3>
               <p className="text-xs text-slate-400 mt-1 line-clamp-2">
                 Analyze semantic vs. baseline keyword retrieval benchmark metrics.
               </p>
@@ -559,10 +595,18 @@ function Dashboard({
               </div>
             ))}
           </div>
-        ) : error && backendStatus === "offline" ? (
+        ) : error ? (
           <div className="rounded-lg bg-slate-800/40 border border-slate-700/60 p-6 text-center text-xs text-slate-400">
-            <p className="font-medium text-slate-300">Memory feed unavailable while backend is offline.</p>
-            <p className="mt-1 text-slate-500">Start the backend server to load recent knowledge activity.</p>
+            <p className="font-medium text-slate-300">
+              {backendStatus === "offline"
+                ? "Memory feed unavailable while backend is offline."
+                : error}
+            </p>
+            <p className="mt-1 text-slate-500">
+              {backendStatus === "offline"
+                ? "Start the backend server to load recent knowledge activity."
+                : "Refresh the dashboard once the memories endpoint recovers."}
+            </p>
           </div>
         ) : recentActivities.length === 0 ? (
           <div className="rounded-lg bg-slate-800/30 border border-dashed border-slate-700/60 p-6 text-center text-xs text-slate-400">

@@ -1,5 +1,27 @@
 import { useState, useEffect, useRef } from "react";
-import { API_ENDPOINTS, buildApiHeaders } from "./api";
+import { API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+
+const FEEDBACK_PAGE_SIZE = 50;
+
+function mergeUniqueFeedback(existing, incoming) {
+  const merged = [...existing];
+  const seenIds = new Set(
+    existing
+      .map((item) => (item?.feedback_id ? String(item.feedback_id) : null))
+      .filter(Boolean)
+  );
+
+  for (const item of incoming) {
+    if (!item || typeof item !== "object") continue;
+    const id = item.feedback_id ? String(item.feedback_id) : null;
+    if (id) {
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+    }
+    merged.push(item);
+  }
+  return merged;
+}
 
 const TIMELINE_FILTERS = [
   { id: "all", label: "All Events" },
@@ -16,24 +38,6 @@ const KNOWN_CATEGORIES = [
   { key: "habit", label: "Habit", color: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30" },
   { key: "personal_context", label: "Personal Context", color: "bg-rose-500/15 text-rose-300 border-rose-500/30" },
 ];
-
-function formatApiError(detail, fallback) {
-  if (typeof detail === "string" && detail.trim()) return detail;
-  if (Array.isArray(detail)) {
-    const parts = detail
-      .map((item) =>
-        typeof item === "string"
-          ? item
-          : item?.msg || item?.message || item?.detail || JSON.stringify(item)
-      )
-      .filter(Boolean);
-    if (parts.length > 0) return parts.join("; ");
-  }
-  if (detail && typeof detail === "object") {
-    return detail.message || detail.detail || JSON.stringify(detail);
-  }
-  return fallback;
-}
 
 function summarizeRepeatedMistakes(freqValue) {
   if (typeof freqValue === "number" && Number.isFinite(freqValue)) {
@@ -75,7 +79,11 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
   const [updatingRuleId, setUpdatingRuleId] = useState(null);
   const [guidanceStatusMessage, setGuidanceStatusMessage] = useState(null);
   const [feedbackList, setFeedbackList] = useState([]);
-  const [feedbackTotal, setFeedbackTotal] = useState(0);
+  const [feedbackTotal, setFeedbackTotal] = useState(null);
+  const [feedbackNextOffset, setFeedbackNextOffset] = useState(0);
+  const [feedbackHasMore, setFeedbackHasMore] = useState(false);
+  const [feedbackLoadingMore, setFeedbackLoadingMore] = useState(false);
+  const [feedbackLoadMoreError, setFeedbackLoadMoreError] = useState(null);
   const [feedbackError, setFeedbackError] = useState(null);
   const [proposalFilter, setProposalFilter] = useState("all");
   const [optimizing, setOptimizing] = useState(false);
@@ -84,6 +92,8 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
   const isMountedRef = useRef(true);
   const isTogglingGuidanceRef = useRef(false);
   const guidanceMutationVersionRef = useRef(0);
+  const isLoadingFeedbackMoreRef = useRef(false);
+  const feedbackRequestSeqRef = useRef(0);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -95,6 +105,10 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
   if (userId !== prevUserId) {
     setPrevUserId(userId);
     setInputUserId(userId);
+    setMemories([]);
+    setError(null);
+    setLoadFailed(false);
+    setFeedbackLoadMoreError(null);
     setLoading(true);
     setLearningLoading(true);
   }
@@ -105,28 +119,22 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
 
     async function fetchLearningData() {
       const requestGuidanceVersion = guidanceMutationVersionRef.current;
+      feedbackRequestSeqRef.current += 1;
+      const requestFeedbackSeq = feedbackRequestSeqRef.current;
       const [memResult, histResult, guidResult, fbResult] = await Promise.allSettled([
         fetch(API_ENDPOINTS.memories(userId.trim())),
         fetch(API_ENDPOINTS.learningHistory()),
         fetch(API_ENDPOINTS.learningGuidance()),
-        fetch(API_ENDPOINTS.feedback("?limit=50&offset=0")),
+        fetch(API_ENDPOINTS.feedback(`?limit=${FEEDBACK_PAGE_SIZE}&offset=0`)),
       ]);
 
       if (memResult.status === "fulfilled") {
         const response = memResult.value;
         if (!response.ok) {
-          let errorDetail = `Backend returned status ${response.status} (${response.statusText})`;
-          try {
-            const errData = await response.json();
-            if (errData?.detail) {
-              errorDetail =
-                typeof errData.detail === "string"
-                  ? errData.detail
-                  : JSON.stringify(errData.detail);
-            }
-          } catch {
-            // Ignore JSON parse errors
-          }
+          const errorDetail = await parseApiError(
+            response,
+            `Backend returned status ${response.status} (${response.statusText})`
+          );
           if (!ignore) {
             setError(errorDetail);
             setLoadFailed(true);
@@ -167,7 +175,16 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
           }
         }
       } else if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
-        setLearningError("Unable to load behavioral self-improvement history from backend.");
+        const errMsg =
+          histResult.status === "fulfilled"
+            ? await parseApiError(
+                histResult.value,
+                "Unable to load behavioral self-improvement history from backend."
+              )
+            : "Unable to load behavioral self-improvement history from backend.";
+        if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
+          setLearningError(errMsg);
+        }
       }
 
       if (guidResult.status === "fulfilled" && guidResult.value.ok) {
@@ -183,24 +200,63 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
           }
         }
       } else if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
-        setGuidanceError("Unable to load behavioral guidance rules from backend.");
+        const errMsg =
+          guidResult.status === "fulfilled"
+            ? await parseApiError(
+                guidResult.value,
+                "Unable to load behavioral guidance rules from backend."
+              )
+            : "Unable to load behavioral guidance rules from backend.";
+        if (!ignore && requestGuidanceVersion === guidanceMutationVersionRef.current) {
+          setGuidanceError(errMsg);
+        }
       }
 
       if (fbResult.status === "fulfilled" && fbResult.value.ok) {
         try {
           const fbData = await fbResult.value.json();
-          if (!ignore) {
-            setFeedbackList(Array.isArray(fbData.feedback) ? fbData.feedback : []);
-            setFeedbackTotal(typeof fbData.total === "number" ? fbData.total : 0);
+          if (!ignore && requestFeedbackSeq === feedbackRequestSeqRef.current) {
+            const rawItems = Array.isArray(fbData.feedback) ? fbData.feedback : [];
+            const deduped = mergeUniqueFeedback([], rawItems);
+            const knownTotal =
+              typeof fbData.total === "number" && Number.isFinite(fbData.total)
+                ? fbData.total
+                : null;
+            setFeedbackList(deduped);
+            setFeedbackTotal(knownTotal);
+            setFeedbackNextOffset(rawItems.length);
+            setFeedbackHasMore(
+              knownTotal !== null
+                ? rawItems.length > 0 && rawItems.length < knownTotal
+                : rawItems.length >= FEEDBACK_PAGE_SIZE
+            );
             setFeedbackError(null);
+            setFeedbackLoadMoreError(null);
           }
         } catch {
-          if (!ignore) {
+          if (!ignore && requestFeedbackSeq === feedbackRequestSeqRef.current) {
+            setFeedbackList([]);
+            setFeedbackTotal(null);
+            setFeedbackNextOffset(0);
+            setFeedbackHasMore(false);
             setFeedbackError("Failed to parse feedback history response.");
           }
         }
-      } else if (!ignore) {
-        setFeedbackError("Unable to load recorded feedback history from backend.");
+      } else if (!ignore && requestFeedbackSeq === feedbackRequestSeqRef.current) {
+        const errMsg =
+          fbResult.status === "fulfilled"
+            ? await parseApiError(
+                fbResult.value,
+                "Unable to load recorded feedback history from backend."
+              )
+            : "Unable to load recorded feedback history from backend.";
+        if (!ignore && requestFeedbackSeq === feedbackRequestSeqRef.current) {
+          setFeedbackList([]);
+          setFeedbackTotal(null);
+          setFeedbackNextOffset(0);
+          setFeedbackHasMore(false);
+          setFeedbackError(errMsg);
+        }
       }
 
       if (!ignore) {
@@ -228,12 +284,12 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: 10 }),
       });
-      const data = await res.json();
       if (!res.ok) {
         throw new Error(
-          formatApiError(data?.detail, `Optimization failed with status ${res.status}`)
+          await parseApiError(res, `Optimization failed with status ${res.status}`)
         );
       }
+      const data = await res.json();
       setOptimizeMessage(data.message || "Optimization completed.");
       setRefreshCount((c) => c + 1);
     } catch (err) {
@@ -266,7 +322,77 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     setRefreshCount((c) => c + 1);
   };
 
+  const handleLoadMoreFeedback = async () => {
+    if (
+      isLoadingFeedbackMoreRef.current ||
+      feedbackLoadingMore ||
+      learningLoading ||
+      !feedbackHasMore
+    ) {
+      return;
+    }
+
+    isLoadingFeedbackMoreRef.current = true;
+    const requestSeq = feedbackRequestSeqRef.current;
+    setFeedbackLoadingMore(true);
+    setFeedbackLoadMoreError(null);
+
+    try {
+      const res = await fetch(
+        API_ENDPOINTS.feedback(
+          `?limit=${FEEDBACK_PAGE_SIZE}&offset=${feedbackNextOffset}`
+        )
+      );
+      if (!res.ok) {
+        throw new Error(
+          await parseApiError(
+            res,
+            `Failed to load more feedback (${res.status})`
+          )
+        );
+      }
+
+      const data = await res.json();
+      if (!isMountedRef.current || requestSeq !== feedbackRequestSeqRef.current) {
+        return;
+      }
+
+      const rawItems = Array.isArray(data.feedback) ? data.feedback : [];
+      const knownTotal =
+        typeof data.total === "number" && Number.isFinite(data.total)
+          ? data.total
+          : feedbackTotal;
+      const nextCursor = feedbackNextOffset + rawItems.length;
+
+      setFeedbackList((prev) => mergeUniqueFeedback(prev, rawItems));
+      setFeedbackTotal(knownTotal);
+      setFeedbackNextOffset(nextCursor);
+      setFeedbackHasMore(
+        rawItems.length === 0
+          ? false
+          : knownTotal !== null
+          ? nextCursor < knownTotal
+          : rawItems.length >= FEEDBACK_PAGE_SIZE
+      );
+    } catch (err) {
+      if (isMountedRef.current && requestSeq === feedbackRequestSeqRef.current) {
+        let errMsg = err.message || "Failed to load more feedback.";
+        if (err.message && err.message.toLowerCase().includes("failed to fetch")) {
+          errMsg = "Cannot connect to the AI backend to load more feedback.";
+        }
+        setFeedbackLoadMoreError(errMsg);
+      }
+    } finally {
+      isLoadingFeedbackMoreRef.current = false;
+      if (isMountedRef.current) {
+        setFeedbackLoadingMore(false);
+      }
+    }
+  };
+
   // Behavioral self-improvement derived values
+  const learningUnavailable = Boolean(learningError) || !learningHistory;
+  const memoryStatsUnavailable = Boolean(error) || loadFailed;
   const behaviorStats = learningHistory?.statistics || {};
   const activeGuidanceCount = guidanceRecords.filter((g) => g.is_active).length;
   const { total: repeatedMistakeCount, subtitle: repeatedMistakeSubtitle } =
@@ -286,18 +412,13 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         body: JSON.stringify({ is_active: targetActive }),
       });
 
-      let data = null;
-      try {
-        data = await res.json();
-      } catch {
-        data = null;
-      }
-
       if (!res.ok) {
         throw new Error(
-          formatApiError(data?.detail, `Failed to update guidance rule (${res.status})`)
+          await parseApiError(res, `Failed to update guidance rule (${res.status})`)
         );
       }
+
+      const data = await res.json().catch(() => null);
 
       guidanceMutationVersionRef.current += 1;
       const postPatchVersion = guidanceMutationVersionRef.current;
@@ -426,6 +547,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
   const events = [];
 
   memories.forEach((mem, index) => {
+    const memKey = mem.id ?? index;
     const created = parseDate(mem.created_at);
     const updated = parseDate(mem.updated_at);
     const recalled = parseDate(mem.last_used_at);
@@ -433,7 +555,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     // 1. Knowledge Acquired event (for each valid created_at)
     if (created) {
       events.push({
-        id: `${index}-acquired`,
+        id: `${memKey}-acquired`,
         type: "acquired",
         typeLabel: "Knowledge Acquired",
         date: created,
@@ -448,7 +570,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     // 2. Knowledge Updated event (only when updated_at is later than created_at)
     if (created && updated && updated.getTime() > created.getTime()) {
       events.push({
-        id: `${index}-updated`,
+        id: `${memKey}-updated`,
         type: "updated",
         typeLabel: "Knowledge Updated",
         date: updated,
@@ -463,7 +585,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     // 3. Context Recalled event (one event for valid last_used_at)
     if (recalled) {
       events.push({
-        id: `${index}-recalled`,
+        id: `${memKey}-recalled`,
         type: "recalled",
         typeLabel: "Context Recalled",
         date: recalled,
@@ -590,7 +712,8 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         <button
           type="button"
           onClick={() => setActiveTab("memory")}
-          className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${
+          aria-pressed={activeTab === "memory"}
+          className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 ${
             activeTab === "memory"
               ? "bg-teal-600 text-white border-teal-500 shadow-sm"
               : "bg-slate-900 text-slate-400 border-slate-800 hover:text-white hover:bg-slate-800"
@@ -601,13 +724,15 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         <button
           type="button"
           onClick={() => setActiveTab("behavioral")}
-          className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${
+          aria-pressed={activeTab === "behavioral"}
+          className={`px-4 py-2 rounded-lg text-sm font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 ${
             activeTab === "behavioral"
               ? "bg-teal-600 text-white border-teal-500 shadow-sm"
               : "bg-slate-900 text-slate-400 border-slate-800 hover:text-white hover:bg-slate-800"
           }`}
         >
-          Behavioral Self-Improvement ({proposals.length})
+          Behavioral Self-Improvement (
+          {learningLoading ? "..." : learningUnavailable ? "—" : proposals.length})
         </button>
       </div>
 
@@ -627,7 +752,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
               type="button"
               onClick={handleRunOptimization}
               disabled={optimizing || learningLoading}
-              className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors shrink-0 self-start sm:self-auto"
+              className="bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors shrink-0 self-start sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
             >
               {optimizing ? "Optimizing..." : "Run Self-Learning Optimization"}
             </button>
@@ -657,27 +782,35 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Feedback Collected</p>
               <h2 className="text-3xl font-bold mt-2 text-white">
-                {learningLoading ? "..." : behaviorStats.total_feedback ?? 0}
+                {learningLoading ? "..." : learningUnavailable ? "—" : behaviorStats.total_feedback ?? 0}
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                +{behaviorStats.positive_feedback ?? 0} positive / -{behaviorStats.negative_feedback ?? 0} negative
+                {learningLoading
+                  ? "Loading..."
+                  : learningUnavailable
+                  ? "Stats unavailable"
+                  : `+${behaviorStats.positive_feedback ?? 0} positive / -${behaviorStats.negative_feedback ?? 0} negative`}
               </p>
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Total Proposals</p>
               <h2 className="text-3xl font-bold mt-2 text-indigo-400">
-                {learningLoading ? "..." : behaviorStats.total_proposals ?? 0}
+                {learningLoading ? "..." : learningUnavailable ? "—" : behaviorStats.total_proposals ?? 0}
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                Acceptance rate: {behaviorStats.acceptance_rate ?? 0}%
+                {learningLoading
+                  ? "Loading..."
+                  : learningUnavailable
+                  ? "Acceptance rate: —"
+                  : `Acceptance rate: ${behaviorStats.acceptance_rate ?? 0}%`}
               </p>
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Accepted Rules</p>
               <h2 className="text-3xl font-bold mt-2 text-emerald-400">
-                {learningLoading ? "..." : behaviorStats.accepted_proposals ?? 0}
+                {learningLoading ? "..." : learningUnavailable ? "—" : behaviorStats.accepted_proposals ?? 0}
               </h2>
               <p className="text-xs text-slate-500 mt-1">Active in future prompts</p>
             </div>
@@ -685,10 +818,14 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Rejected Rules</p>
               <h2 className="text-3xl font-bold mt-2 text-rose-400">
-                {learningLoading ? "..." : behaviorStats.rejected_proposals ?? 0}
+                {learningLoading ? "..." : learningUnavailable ? "—" : behaviorStats.rejected_proposals ?? 0}
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                Inconclusive: {behaviorStats.inconclusive_proposals ?? 0}
+                {learningLoading
+                  ? "Loading..."
+                  : learningUnavailable
+                  ? "Inconclusive: —"
+                  : `Inconclusive: ${behaviorStats.inconclusive_proposals ?? 0}`}
               </p>
             </div>
           </div>
@@ -700,6 +837,8 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
               <h2 className="text-2xl font-bold mt-2 text-teal-400">
                 {learningLoading
                   ? "..."
+                  : learningUnavailable
+                  ? "—"
                   : `${behaviorStats.before_learning_avg_score ?? 0}% → ${behaviorStats.after_learning_avg_score ?? 0}%`}
               </h2>
               <p className="text-xs text-slate-500 mt-1">Mean across validated proposals</p>
@@ -708,7 +847,11 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Behavioral Consistency</p>
               <h2 className="text-2xl font-bold mt-2 text-white">
-                {learningLoading ? "..." : `${behaviorStats.behavioral_consistency ?? 100}%`}
+                {learningLoading
+                  ? "..."
+                  : learningUnavailable || behaviorStats.behavioral_consistency == null
+                  ? "—"
+                  : `${behaviorStats.behavioral_consistency}%`}
               </h2>
               <p className="text-xs text-slate-500 mt-1">Case pass rate after learning</p>
             </div>
@@ -716,7 +859,11 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Retention Rate</p>
               <h2 className="text-2xl font-bold mt-2 text-emerald-400">
-                {learningLoading ? "..." : `${behaviorStats.improvement_retention_rate ?? 0}%`}
+                {learningLoading
+                  ? "..."
+                  : learningUnavailable || behaviorStats.improvement_retention_rate == null
+                  ? "—"
+                  : `${behaviorStats.improvement_retention_rate}%`}
               </h2>
               <p className="text-xs text-slate-500 mt-1">Accepted rules remaining active</p>
             </div>
@@ -724,10 +871,14 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
               <p className="text-slate-400 text-sm font-medium">Repeated Mistakes</p>
               <h2 className="text-2xl font-bold mt-2 text-amber-400">
-                {learningLoading ? "..." : repeatedMistakeCount}
+                {learningLoading ? "..." : learningUnavailable ? "—" : repeatedMistakeCount}
               </h2>
               <p className="text-xs text-slate-500 mt-1 break-words">
-                {repeatedMistakeSubtitle}
+                {learningLoading
+                  ? "Loading..."
+                  : learningUnavailable
+                  ? "Stats unavailable"
+                  : repeatedMistakeSubtitle}
               </p>
             </div>
           </div>
@@ -885,8 +1036,9 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
                   <button
                     key={f.id}
                     type="button"
+                    aria-pressed={proposalFilter === f.id}
                     onClick={() => setProposalFilter(f.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
                       proposalFilter === f.id
                         ? "bg-teal-600 text-white border-teal-500 shadow-sm"
                         : "bg-slate-800 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700/60"
@@ -990,7 +1142,11 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
               <div>
                 <h2 className="text-xl font-semibold">User Feedback History</h2>
                 <p className="text-xs text-slate-400 mt-1">
-                  Latest feedback entries ({feedbackTotal} total) used to diagnose weaknesses
+                  {learningLoading
+                    ? "Loading feedback entries..."
+                    : feedbackTotal !== null
+                    ? `Showing ${feedbackList.length} of ${feedbackTotal} total entries used to diagnose weaknesses`
+                    : `Showing ${feedbackList.length} fetched entries (total count unavailable)`}
                 </p>
               </div>
             </div>
@@ -1006,52 +1162,89 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
                 No user feedback entries recorded yet. Rate assistant messages in Chat to log feedback.
               </div>
             ) : (
-              <div className="space-y-3">
-                {feedbackList.map((fb) => {
-                  const isPos = fb.rating === "positive";
-                  const isNeg = fb.rating === "negative";
-                  return (
-                    <div
-                      key={fb.feedback_id}
-                      className="rounded-xl bg-slate-800/60 border border-slate-700/60 p-4 text-xs space-y-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`px-2 py-0.5 rounded-full font-semibold border capitalize ${
-                              isPos
-                                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                                : isNeg
-                                ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
-                                : "bg-slate-700 text-slate-300 border-slate-600"
-                            }`}
-                          >
-                            {fb.rating}
-                          </span>
-                          {fb.failure_category && (
-                            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
-                              {fb.failure_category}
+              <div className="space-y-4">
+                <div className="space-y-3">
+                  {feedbackList.map((fb, idx) => {
+                    const isPos = fb.rating === "positive";
+                    const isNeg = fb.rating === "negative";
+                    return (
+                      <div
+                        key={fb.feedback_id ?? `fb-${idx}`}
+                        className="rounded-xl bg-slate-800/60 border border-slate-700/60 p-4 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-semibold border capitalize ${
+                                isPos
+                                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                  : isNeg
+                                  ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                                  : "bg-slate-700 text-slate-300 border-slate-600"
+                              }`}
+                            >
+                              {fb.rating}
                             </span>
-                          )}
-                          <span className="text-slate-400 font-mono">
-                            user: {fb.user_id}
+                            {fb.failure_category && (
+                              <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
+                                {fb.failure_category}
+                              </span>
+                            )}
+                            <span className="text-slate-400 font-mono">
+                              user: {fb.user_id}
+                            </span>
+                          </div>
+                          <span className="text-slate-400">
+                            {formatDate(parseDate(fb.timestamp))}
                           </span>
                         </div>
-                        <span className="text-slate-400">
-                          {formatDate(parseDate(fb.timestamp))}
-                        </span>
-                      </div>
-                      <p className="text-slate-200">
-                        <span className="text-slate-400 font-semibold">Query:</span> {fb.query}
-                      </p>
-                      {fb.comment && (
-                        <p className="text-slate-300 italic">
-                          <span className="text-slate-400 not-italic font-semibold">Comment:</span> {fb.comment}
+                        <p className="text-slate-200">
+                          <span className="text-slate-400 font-semibold">Query:</span> {fb.query}
                         </p>
-                      )}
-                    </div>
-                  );
-                })}
+                        {fb.comment && (
+                          <p className="text-slate-300 italic">
+                            <span className="text-slate-400 not-italic font-semibold">Comment:</span> {fb.comment}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {feedbackLoadMoreError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg bg-rose-950/30 border border-rose-800/40 px-3.5 py-2.5 text-xs text-rose-300 flex items-center justify-between gap-3"
+                  >
+                    <span>{feedbackLoadMoreError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setFeedbackLoadMoreError(null)}
+                      aria-label="Dismiss feedback pagination error"
+                      className="text-rose-400 hover:text-rose-200 text-xs shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded px-1"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                {feedbackHasMore && (
+                  <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800">
+                    <span className="text-xs text-slate-400">
+                      {feedbackTotal !== null
+                        ? `${Math.max(0, feedbackTotal - feedbackList.length)} more entry(s) available`
+                        : "More entries may be available"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleLoadMoreFeedback}
+                      disabled={feedbackLoadingMore}
+                      className="px-4 py-2 rounded-lg text-xs sm:text-sm font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+                    >
+                      {feedbackLoadingMore ? "Loading more..." : "Load More Feedback"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1063,7 +1256,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Knowledge Acquired</p>
           <h2 className="text-3xl font-bold mt-2 text-white">
-            {loading ? "..." : totalAcquired}
+            {loading ? "..." : memoryStatsUnavailable ? "—" : totalAcquired}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Total learned facts</p>
         </div>
@@ -1071,7 +1264,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Knowledge Updated</p>
           <h2 className="text-3xl font-bold mt-2 text-indigo-400">
-            {loading ? "..." : totalUpdated}
+            {loading ? "..." : memoryStatsUnavailable ? "—" : totalUpdated}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Refined after creation</p>
         </div>
@@ -1079,7 +1272,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Knowledge Recalled</p>
           <h2 className="text-3xl font-bold mt-2 text-amber-400">
-            {loading ? "..." : totalRecalled}
+            {loading ? "..." : memoryStatsUnavailable ? "—" : totalRecalled}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Retrieved in conversation</p>
         </div>
@@ -1087,7 +1280,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
         <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-sm">
           <p className="text-slate-400 text-sm font-medium">Utilization Rate</p>
           <h2 className="text-3xl font-bold mt-2 text-teal-400">
-            {loading ? "..." : `${utilizationRate}%`}
+            {loading ? "..." : memoryStatsUnavailable ? "—" : `${utilizationRate}%`}
           </h2>
           <p className="text-xs text-slate-500 mt-1">Memories actively reused</p>
         </div>

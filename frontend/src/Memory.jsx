@@ -1,5 +1,44 @@
-import { useState, useEffect } from "react";
-import { API_ENDPOINTS, buildApiHeaders } from "./api";
+import { useState, useEffect, useRef } from "react";
+import { API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+
+const MEMORIES_PAGE_SIZE = 20;
+const ALLOWED_INGEST_EXTENSIONS = [".txt", ".md", ".docx", ".pdf"];
+
+function validateServerIngestPath(rawPath) {
+  const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
+  if (!trimmed) {
+    return "Please enter a server-side document path.";
+  }
+  if (trimmed.length > 1024) {
+    return "Document path exceeds maximum length of 1024 characters.";
+  }
+  const segments = trimmed.split(/[\\/]+/);
+  if (segments.some((seg) => seg === "..")) {
+    return "Parent directory traversal ('..') is not allowed.";
+  }
+  const filename = segments[segments.length - 1] || "";
+  const lastDot = filename.lastIndexOf(".");
+  const ext = lastDot >= 0 ? filename.slice(lastDot).toLowerCase() : "";
+  if (!ALLOWED_INGEST_EXTENSIONS.includes(ext)) {
+    return `Unsupported file format${ext ? ` '${ext}'` : ""}. Allowed formats: ${ALLOWED_INGEST_EXTENSIONS.join(", ")}.`;
+  }
+  return null;
+}
+
+function deduplicateMemories(items) {
+  if (!Array.isArray(items)) return [];
+  const seenIds = new Set();
+  const result = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (item.id !== undefined && item.id !== null) {
+      if (seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+    }
+    result.push(item);
+  }
+  return result;
+}
 
 const CATEGORIES = [
   { id: "all", label: "All" },
@@ -23,11 +62,38 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   const [refreshCount, setRefreshCount] = useState(0);
   const [fetchedAt, setFetchedAt] = useState(() => Date.now());
   const [deletingId, setDeletingId] = useState(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [apiTotalCount, setApiTotalCount] = useState(null);
+  const [ingestPath, setIngestPath] = useState("");
+  const [ingesting, setIngesting] = useState(false);
+  const [ingestResult, setIngestResult] = useState(null);
+  const [ingestError, setIngestError] = useState(null);
+
+  const activeUserRef = useRef(userId);
+  const ingestingRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeUserRef.current = userId;
+  }, [userId]);
 
   if (userId !== prevUserId) {
     setPrevUserId(userId);
     setInputUserId(userId);
     setLoading(true);
+    setMemories([]);
+    setApiTotalCount(null);
+    setError(null);
+    setLoadFailed(false);
+    setDeletingId(null);
+    setCurrentPage(1);
   }
 
   useEffect(() => {
@@ -40,24 +106,22 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
         );
 
         if (!response.ok) {
-          let errorDetail = `Backend returned status ${response.status} (${response.statusText})`;
-          try {
-            const errData = await response.json();
-            if (errData?.detail) {
-              errorDetail =
-                typeof errData.detail === "string"
-                  ? errData.detail
-                  : JSON.stringify(errData.detail);
-            }
-          } catch {
-            // Ignore JSON parsing errors for error responses
-          }
+          const errorDetail = await parseApiError(
+            response,
+            `Backend returned status ${response.status} (${response.statusText})`
+          );
           throw new Error(errorDetail);
         }
 
         const data = await response.json();
         if (!ignore) {
-          setMemories(Array.isArray(data.memories) ? data.memories : []);
+          const deduped = deduplicateMemories(data.memories);
+          setMemories(deduped);
+          setApiTotalCount(
+            typeof data.count === "number" && Number.isFinite(data.count)
+              ? data.count
+              : null
+          );
           setFetchedAt(Date.now());
           setError(null);
           setLoadFailed(false);
@@ -76,6 +140,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
           setError(errorMessage);
           setLoadFailed(true);
           setMemories([]);
+          setApiTotalCount(null);
         }
       } finally {
         if (!ignore) {
@@ -116,32 +181,113 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
 
   const handleDeleteMemory = async (mem) => {
     if (!mem?.id || deletingId !== null) return;
+    const targetUser = userId.trim();
     setDeletingId(mem.id);
     setError(null);
     try {
       const res = await fetch(
-        API_ENDPOINTS.deleteMemory(userId.trim(), mem.id),
+        API_ENDPOINTS.deleteMemory(targetUser, mem.id),
         {
           method: "DELETE",
           headers: buildApiHeaders(),
         }
       );
+      if (activeUserRef.current.trim() !== targetUser) return;
       if (!res.ok) {
-        let detail = `Failed to delete memory (${res.status})`;
-        try {
-          const errData = await res.json();
-          if (errData?.detail) detail = errData.detail;
-        } catch {
-          // Ignore parse error
-        }
+        const detail = await parseApiError(
+          res,
+          `Failed to delete memory (${res.status})`
+        );
         throw new Error(detail);
       }
       setMemories((prev) => prev.filter((item) => item.id !== mem.id));
+      setApiTotalCount((prevCount) =>
+        typeof prevCount === "number" ? Math.max(0, prevCount - 1) : null
+      );
     } catch (err) {
+      if (activeUserRef.current.trim() !== targetUser) return;
       setError(err.message || "Failed to delete memory.");
     } finally {
-      setDeletingId(null);
+      if (activeUserRef.current.trim() === targetUser) {
+        setDeletingId(null);
+      }
     }
+  };
+
+  const handleIngestDocument = async (e) => {
+    if (e) e.preventDefault();
+    if (ingestingRef.current || ingesting) return;
+
+    const validationError = validateServerIngestPath(ingestPath);
+    if (validationError) {
+      setIngestError(validationError);
+      setIngestResult(null);
+      return;
+    }
+
+    const targetPath = ingestPath.trim();
+    ingestingRef.current = true;
+    setIngesting(true);
+    setIngestError(null);
+    setIngestResult(null);
+
+    try {
+      const res = await fetch(API_ENDPOINTS.ingest(), {
+        method: "POST",
+        headers: buildApiHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ file_path: targetPath }),
+      });
+
+      if (!isMountedRef.current) return;
+
+      if (!res.ok) {
+        const detail = await parseApiError(
+          res,
+          `Document ingestion failed (${res.status})`
+        );
+        throw new Error(detail);
+      }
+
+      const data = await res.json();
+      if (!isMountedRef.current) return;
+
+      if (data?.success === false) {
+        setIngestError(
+          data.message ||
+            "Failed to ingest document. Verify file content and model configuration."
+        );
+        setIngestResult(null);
+        return;
+      }
+
+      setIngestResult({
+        success: true,
+        message: data?.message || "Document ingested successfully.",
+        submittedPath: targetPath,
+      });
+      setIngestPath("");
+    } catch (err) {
+      if (isMountedRef.current) {
+        let msg = err?.message || "Failed to ingest document.";
+        if (msg.toLowerCase().includes("failed to fetch")) {
+          msg =
+            "Cannot connect to the AI backend. Please verify the backend server is running.";
+        }
+        setIngestError(msg);
+      }
+    } finally {
+      ingestingRef.current = false;
+      if (isMountedRef.current) {
+        setIngesting(false);
+      }
+    }
+  };
+
+  const handleClearIngest = () => {
+    if (ingesting) return;
+    setIngestPath("");
+    setIngestError(null);
+    setIngestResult(null);
   };
 
   const formatDate = (isoString) => {
@@ -182,7 +328,9 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   };
 
   // ─── Statistics Calculation (Pure from state) ────────────────────────────
-  const totalMemories = memories.length;
+  const totalMemories =
+    apiTotalCount !== null ? Math.max(apiTotalCount, memories.length) : memories.length;
+  const hasPartialFetch = apiTotalCount !== null && apiTotalCount > memories.length;
 
   const distinctCategories = new Set(
     memories.map((m) => m.type?.toLowerCase().trim()).filter(Boolean)
@@ -223,6 +371,14 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
 
     return true;
   });
+
+  // ─── Client-Side Pagination over Filtered Results ─────────────────────────
+  const totalFiltered = filteredMemories.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / MEMORIES_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * MEMORIES_PAGE_SIZE;
+  const endIndex = Math.min(startIndex + MEMORIES_PAGE_SIZE, totalFiltered);
+  const paginatedMemories = filteredMemories.slice(startIndex, endIndex);
 
   return (
     <div className="max-w-6xl mx-auto">
@@ -374,7 +530,10 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setCurrentPage(1);
+            }}
             placeholder="Search memories by content, scope, keyword, or source..."
             aria-label="Search memories"
             className={`w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 py-2.5 text-sm sm:text-base text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent transition-colors ${
@@ -384,7 +543,10 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
           {searchQuery && (
             <button
               type="button"
-              onClick={() => setSearchQuery("")}
+              onClick={() => {
+                setSearchQuery("");
+                setCurrentPage(1);
+              }}
               aria-label="Clear search query"
               className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-white text-xs rounded-r-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
             >
@@ -402,7 +564,10 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
                 key={cat.id}
                 type="button"
                 aria-pressed={isActive}
-                onClick={() => setSelectedCategory(cat.id)}
+                onClick={() => {
+                  setSelectedCategory(cat.id);
+                  setCurrentPage(1);
+                }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
                   isActive
                     ? "bg-teal-600 text-white border-teal-500 shadow-sm"
@@ -418,10 +583,12 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
 
       {/* Stored Memories Section */}
       <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <h2 className="text-xl font-semibold">Stored Memories</h2>
           <span className="text-xs text-slate-400">
-            Showing {filteredMemories.length} of {totalMemories}
+            {hasPartialFetch
+              ? `Showing ${filteredMemories.length} of ${memories.length} loaded (${totalMemories} total)`
+              : `Showing ${filteredMemories.length} of ${totalMemories}`}
           </span>
         </div>
 
@@ -443,7 +610,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
               </div>
             ))}
           </div>
-        ) : error || loadFailed ? (
+        ) : loadFailed ? (
           /* Error State: Backend failed to respond */
           <div className="rounded-lg bg-rose-950/20 border border-rose-800/40 p-8 text-center my-4">
             <p className="text-rose-200 font-medium">
@@ -501,6 +668,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
               onClick={() => {
                 setSearchQuery("");
                 setSelectedCategory("all");
+                setCurrentPage(1);
               }}
               className="mt-4 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
             >
@@ -509,8 +677,9 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
           </div>
         ) : (
           /* Grid of Memory Cards */
+          <>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {filteredMemories.map((mem, index) => {
+            {paginatedMemories.map((mem, index) => {
               const importancePercent = Math.round(
                 (typeof mem.importance === "number" ? mem.importance : 0.5) * 100
               );
@@ -522,7 +691,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
 
               return (
                 <div
-                  key={index}
+                  key={mem.id ?? index}
                   className="rounded-xl bg-slate-800/80 border border-slate-700/60 p-5 flex flex-col justify-between hover:border-slate-600 transition-all shadow-sm"
                 >
                   <div>
@@ -633,8 +802,145 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
               );
             })}
           </div>
+
+          {totalPages > 1 && (
+            <nav
+              aria-label="Memory pagination"
+              className="mt-6 pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm"
+            >
+              <span className="text-slate-400">
+                Page <span className="font-semibold text-slate-200">{safePage}</span> of{" "}
+                <span className="font-semibold text-slate-200">{totalPages}</span>{" "}
+                <span className="text-slate-500">
+                  ({startIndex + 1}–{endIndex} of {totalFiltered})
+                </span>
+              </span>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage(Math.max(1, safePage - 1))}
+                  disabled={safePage <= 1}
+                  aria-label="Previous memories page"
+                  className="px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage(Math.min(totalPages, safePage + 1))}
+                  disabled={safePage >= totalPages}
+                  aria-label="Next memories page"
+                  className="px-3.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+                >
+                  Next
+                </button>
+              </div>
+            </nav>
+          )}
+          </>
         )}
       </div>
+
+      {/* Knowledge Document Ingestion (RAG - Server-Side Path) */}
+      <section
+        aria-label="Knowledge Document Ingestion"
+        className="bg-slate-900 border border-slate-800 rounded-xl p-4 sm:p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-lg sm:text-xl font-semibold text-white">
+              Knowledge Document Ingestion (RAG)
+            </h2>
+            <span className="text-[11px] px-2.5 py-0.5 rounded-full font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              Server-Side Path Only
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-lg bg-slate-800/50 border border-slate-700/70 p-3 text-xs text-slate-300 space-y-1.5 leading-relaxed">
+          <p>
+            The backend <code className="text-teal-300 bg-slate-900 px-1 py-0.5 rounded">POST /ingest</code> endpoint indexes an existing document from a{" "}
+            <strong className="text-white">server-side file path</strong> on the backend host into the SQLite RAG vector store.
+          </p>
+          <p className="text-slate-400">
+            Supported formats:{" "}
+            <span className="font-mono text-slate-200">.txt, .md, .docx, .pdf</span>{" "}
+            (non-empty, up to 10 MB default; requires Gemini embeddings). Browser file uploads and indexed document listing/deletion endpoints are not exposed by the current backend API.
+          </p>
+        </div>
+
+        <form onSubmit={handleIngestDocument} className="space-y-3" noValidate>
+          <div>
+            <label
+              htmlFor="rag-ingest-path"
+              className="block text-xs sm:text-sm font-medium text-slate-200 mb-1.5"
+            >
+              Server-Side Document Path
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                id="rag-ingest-path"
+                type="text"
+                value={ingestPath}
+                onChange={(e) => {
+                  setIngestPath(e.target.value);
+                  if (ingestError) setIngestError(null);
+                }}
+                disabled={ingesting}
+                placeholder="e.g., documents/notes.md"
+                aria-describedby="rag-ingest-help"
+                className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-3.5 py-2 text-xs sm:text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent disabled:opacity-60"
+              />
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="submit"
+                  disabled={ingesting || !ingestPath.trim()}
+                  className="bg-teal-600 hover:bg-teal-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+                >
+                  {ingesting ? "Ingesting..." : "Ingest Document"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearIngest}
+                  disabled={ingesting || (!ingestPath && !ingestError && !ingestResult)}
+                  aria-label="Clear document path"
+                  className="bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-700 text-slate-200 text-xs sm:text-sm font-medium px-3 py-2 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+            <p id="rag-ingest-help" className="text-[11px] text-slate-500 mt-1.5">
+              Path is validated by the backend against allowed extensions, size limits, and any server-configured directory restrictions.
+            </p>
+          </div>
+        </form>
+
+        {ingestError && (
+          <div
+            role="alert"
+            className="rounded-lg bg-rose-950/30 border border-rose-800/40 px-3.5 py-2.5 text-xs text-rose-300"
+          >
+            {ingestError}
+          </div>
+        )}
+
+        {ingestResult?.success && (
+          <div
+            role="status"
+            className="rounded-lg bg-emerald-950/30 border border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-200 space-y-1"
+          >
+            <p className="font-semibold">{ingestResult.message}</p>
+            <p className="text-emerald-300/80 font-mono break-all">
+              Submitted path: {ingestResult.submittedPath}
+            </p>
+            <p className="text-[11px] text-slate-400">
+              Note: Indexed document listing and removal are not exposed via backend API.
+            </p>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
