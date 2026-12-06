@@ -393,6 +393,10 @@ class HeldOutEvaluationRequest(BaseModel):
     use_llm_judge: Optional[bool] = None
 
 
+class GuidanceToggleRequest(BaseModel):
+    is_active: bool
+
+
 # ─── Routes ──────────────────────────────────────────────────────────────────
 
 @app.get("/")
@@ -772,17 +776,20 @@ def get_learning_history(
         total_interactions=total_interactions,
     )
     guidance = learning_history_store.get_active_guidance()
+    guidance_records = learning_history_store.list_guidance()
     rejected_rules = learning_history_store.get_rejected_rules()
     proposals = learning_history_store.get_proposals(limit=limit, offset=offset)
 
     return {
         "statistics": stats,
         "active_guidance": guidance,
+        "guidance_records": guidance_records,
         "rejected_rules": rejected_rules,
         "proposals": proposals,
     }
 
 
+<<<<<<< HEAD
 @app.get("/learning/guidance", response_model=GuidanceListResponse)
 def list_guidance_records(
     active_only: bool = Query(default=False),
@@ -824,6 +831,41 @@ def update_guidance_status(
         rule=updated,
         message=f"Guidance rule {rule_id} {state_label}.",
     )
+=======
+@app.get("/learning/guidance")
+def list_guidance_rules(active_only: bool = Query(default=False)):
+    """List validated behavioral guidelines with activation status and rule IDs."""
+    rules = learning_history_store.list_guidance(active_only=active_only)
+    return {
+        "count": len(rules),
+        "guidance": rules,
+    }
+
+
+def _update_guidance_status(rule_id: int, is_active: bool) -> Dict[str, Any]:
+    updated = learning_history_store.set_guidance_active(rule_id, is_active)
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Guidance rule not found.")
+    return {"success": True, "rule": updated}
+
+
+@app.patch("/learning/guidance/{rule_id}", dependencies=[Depends(verify_api_auth)])
+def set_guidance_status(rule_id: int, request: GuidanceToggleRequest):
+    """Activate or deactivate a validated behavioral guideline by rule_id."""
+    return _update_guidance_status(rule_id, request.is_active)
+
+
+@app.post("/learning/guidance/{rule_id}/activate", dependencies=[Depends(verify_api_auth)])
+def activate_guidance_rule(rule_id: int):
+    """Activate a validated behavioral guideline by rule_id."""
+    return _update_guidance_status(rule_id, True)
+
+
+@app.post("/learning/guidance/{rule_id}/deactivate", dependencies=[Depends(verify_api_auth)])
+def deactivate_guidance_rule(rule_id: int):
+    """Deactivate a validated behavioral guideline by rule_id without deleting audit history."""
+    return _update_guidance_status(rule_id, False)
+>>>>>>> 63854f8 (fix: complete backend integration and guidance management)
 
 
 # ─── Session Persistence Endpoints ────────────────────────────────────────────
@@ -946,6 +988,11 @@ def run_live_retrieval_evaluation():
 
 @app.post("/evaluation/held-out", dependencies=[Depends(verify_api_auth)])
 def run_held_out_evaluation(
+<<<<<<< HEAD
+=======
+    use_live_llm: Optional[bool] = None,
+    use_llm_judge: Optional[bool] = None,
+>>>>>>> 63854f8 (fix: complete backend integration and guidance management)
     request: Optional[HeldOutEvaluationRequest] = Body(default=None),
     use_live_llm: Optional[bool] = Query(default=None),
     use_llm_judge: Optional[bool] = Query(default=None),
@@ -962,7 +1009,11 @@ def run_held_out_evaluation(
     with open(held_out_path, "r", encoding="utf-8") as f:
         scenarios = json.load(f)
 
+<<<<<<< HEAD
     effective_use_live_llm: Optional[bool] = None
+=======
+    effective_llm = use_live_llm if use_live_llm is not None else use_llm_judge
+>>>>>>> 63854f8 (fix: complete backend integration and guidance management)
     if request is not None:
         if request.use_live_llm is not None:
             effective_use_live_llm = request.use_live_llm
