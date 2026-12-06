@@ -4,7 +4,7 @@ import random
 import re
 import threading
 import time
-from typing import Callable, Optional, TypeVar
+from typing import Callable, List, Optional, TypeVar
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -24,6 +24,21 @@ API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", "").strip()
 MAX_INPUT_CHARS = int(os.getenv("MAX_INPUT_CHARS", "10000"))
 MAX_INGEST_BYTES = int(os.getenv("MAX_INGEST_BYTES", str(10 * 1024 * 1024)))
 INGEST_ALLOWED_DIR = os.getenv("INGEST_ALLOWED_DIR", "").strip()
+MAX_MEMORIES_PER_USER = int(os.getenv("MAX_MEMORIES_PER_USER", "200"))
+RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "120"))
+RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"
+
+DEFAULT_ALLOWED_ORIGINS = (
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
+)
+
+
+def get_allowed_origins() -> List[str]:
+    """Return configured CORS origins from ALLOWED_ORIGINS or safe local defaults."""
+    raw = os.getenv("ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS)
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    return origins or [o.strip() for o in DEFAULT_ALLOWED_ORIGINS.split(",")]
 
 T = TypeVar("T")
 
@@ -59,12 +74,16 @@ def is_gemini_configured() -> bool:
 
 
 def sanitize_error_message(message: object) -> str:
-    """Redact API keys or credential tokens before logging or returning errors."""
+    """Redact API keys, auth tokens, or credential patterns before logging or returning errors."""
     text = str(message or "")
     key = _current_api_key()
     if key and len(key) > 6:
         text = text.replace(key, "[REDACTED_API_KEY]")
+    auth_token = os.getenv("API_AUTH_TOKEN", API_AUTH_TOKEN).strip()
+    if auth_token and len(auth_token) > 4:
+        text = text.replace(auth_token, "[REDACTED_TOKEN]")
     text = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[REDACTED_API_KEY]", text)
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1[REDACTED_TOKEN]", text)
     return text
 
 

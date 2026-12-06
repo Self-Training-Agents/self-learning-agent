@@ -3,6 +3,7 @@ import logging
 import uuid
 from typing import Dict, Any, List, Optional
 
+from backend.config import MAX_INPUT_CHARS
 from backend.db.database import db_manager, utc_now
 
 logger = logging.getLogger("self_learning_agent.feedback")
@@ -194,10 +195,14 @@ class FeedbackStore:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Record explicit user feedback inside an atomic SQLite transaction."""
-        if not query or not str(query).strip():
+        clean_query = str(query or "").replace("\x00", "").strip()
+        clean_response = str(response or "").replace("\x00", "").strip()
+        if not clean_query:
             raise ValueError("Query cannot be empty.")
-        if not response or not str(response).strip():
+        if not clean_response:
             raise ValueError("Response cannot be empty.")
+        if len(clean_query) > MAX_INPUT_CHARS:
+            raise ValueError(f"Query exceeds maximum length of {MAX_INPUT_CHARS} characters.")
 
         norm_rating = str(rating).strip().lower()
         if norm_rating not in ("positive", "negative", "neutral"):
@@ -205,10 +210,10 @@ class FeedbackStore:
 
         clean_uid = (user_id or "demo_user").strip()
         clean_sid = (session_id or "default").strip()
-        clean_comment = str(comment).strip() if comment else ""
+        clean_comment = str(comment or "").replace("\x00", "").strip()[:2000]
         clean_iid = str(interaction_id).strip() if interaction_id else str(uuid.uuid4())
         feedback_id = str(uuid.uuid4())
-        failure_cat = categorize_failure(str(query), clean_comment, norm_rating)
+        failure_cat = categorize_failure(clean_query, clean_comment, norm_rating)
         now = utc_now()
 
         with db_manager.transaction() as conn:
@@ -246,8 +251,8 @@ class FeedbackStore:
                     clean_iid,
                     clean_uid,
                     clean_sid,
-                    str(query).strip(),
-                    str(response).strip(),
+                    clean_query,
+                    clean_response,
                     norm_rating,
                     failure_cat,
                     clean_comment,
@@ -266,8 +271,8 @@ class FeedbackStore:
             "timestamp": now,
             "user_id": clean_uid,
             "session_id": clean_sid,
-            "query": str(query).strip(),
-            "response": str(response).strip(),
+            "query": clean_query,
+            "response": clean_response,
             "rating": norm_rating,
             "failure_category": failure_cat,
             "comment": clean_comment,

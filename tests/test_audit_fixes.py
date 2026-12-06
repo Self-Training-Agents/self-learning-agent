@@ -1,0 +1,256 @@
+import json
+import sqlite3
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from backend.config import get_allowed_origins
+from backend.db.database import DatabaseManager, db_manager, utc_now
+from backend.db.migrations import migrate_json_to_sqlite
+from backend.learning.feedback_store import FeedbackStore
+from backend.learning.self_learning import SelfLearningOptimizer
+from backend.main import app, rate_limiter
+from backend.memory.memory_scorer import recency_score, score_memory
+from backend.memory.memory_store import load_memories, save_memory
+from backend.rag.document_loader import DocumentLoader
+from backend.retrieval.semantic_search import combined_rerank_search
+
+client = TestClient(app)
+
+
+def test_composite_user_session_isolation_on_same_default_session_id():
+    with patch("backend.main.is_gemini_configured", return_value=True), \
+         patch("backend.main.extract_memory", return_value={"should_remember": False}), \
+         patch("backend.main.run_agent", side_effect=lambda messages, **kwargs: f"Echo: {messages[-1]['content']}"):
+        r_alice = client.post("/chat", json={
+            "user_id": "alice_iso",
+            "session_id": "default",
+            "message": "Alice secret message",
+        })
+        r_bob = client.post("/chat", json={
+            "user_id": "bob_iso",
+            "session_id": "default",
+            "message": "Bob separate message",
+        })
+        assert r_alice.status_code == 200
+        assert r_bob.status_code == 200
+
+    alice_hist = client.get("/sessions/alice_iso/default").json()
+    bob_hist = client.get("/sessions/bob_iso/default").json()
+
+    assert alice_hist["count"] == 2
+    assert bob_hist["count"] == 2
+    assert all("Bob" not in m["content"] for m in alice_hist["messages"])
+    assert all("Alice" not in m["content"] for m in bob_hist["messages"])
+
+
+def test_legacy_single_pk_sessions_schema_migrates_safely(tmp_path):
+    legacy_db = str(tmp_path / "legacy_v1.db")
+    now = utc_now()
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE users (user_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            messages_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE interactions (
+            interaction_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            query TEXT NOT NULL,
+            response TEXT NOT NULL,
+            memories_used_json TEXT NOT NULL DEFAULT '[]',
+            rag_chunks_used_json TEXT NOT NULL DEFAULT '[]',
+            applied_guidance_json TEXT NOT NULL DEFAULT '[]',
+            latency_ms INTEGER,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute("INSERT INTO users VALUES ('u_old', ?, ?)", (now, now))
+    conn.execute(
+        "INSERT INTO sessions VALUES ('default', 'u_old', ?, ?, ?)",
+        (json.dumps([{"role": "user", "content": "hi"}]), now, now),
+    )
+    conn.execute(
+        "INSERT INTO interactions VALUES ('int_1', 'u_old', 'default', 'hi', 'hello', '[]', '[]', '[]', 10, ?)",
+        (now,),
+    )
+    conn.commit()
+    conn.close()
+
+    mgr = DatabaseManager(db_path=legacy_db)
+    mgr.ensure_initialized()
+
+    with mgr.read_connection() as check_conn:
+        cols = check_conn.execute("PRAGMA table_info(sessions)").fetchall()
+        pk_cols = {c["name"]: c["pk"] for c in cols}
+        assert pk_cols["user_id"] > 0 and pk_cols["session_id"] > 0
+        sess_row = check_conn.execute("SELECT messages_json FROM sessions WHERE user_id='u_old'").fetchone()
+        assert json.loads(sess_row["messages_json"]) == [{"role": "user", "content": "hi"}]
+        int_row = check_conn.execute("SELECT query FROM interactions WHERE interaction_id='int_1'").fetchone()
+        assert int_row["query"] == "hi"
+
+
+def test_memory_cap_eviction_and_safe_scoring(monkeypatch):
+    monkeypatch.setenv("MAX_MEMORIES_PER_USER", "3")
+    uid = "bounded_user"
+    for i in range(5):
+        assert save_memory(uid, {
+            "content": f"User note number {i}",
+            "type": "preference",
+            "scope": f"scope_{i}",
+            "importance": 0.2 * (i + 1),
+        }) is True
+
+    stored = load_memories(uid)
+    assert len(stored) == 3
+    contents = {m["content"] for m in stored}
+    # Highest-importance items survive eviction
+    assert "User note number 4" in contents
+    assert "User note number 3" in contents
+
+    # Naive ISO timestamp & invalid numeric values do not raise
+    assert recency_score({"updated_at": "2025-01-01T00:00:00"}) > 0.0
+    assert isinstance(score_memory({"importance": "invalid", "confidence": None}, "query"), float)
+
+
+def test_semantic_search_resolves_scope_conflicts():
+    uid = "semantic_conflict_user"
+    save_memory(uid, {
+        "content": "User prefers Python for backend services.",
+        "type": "preference",
+        "scope": "backend_api",
+        "importance": 0.9,
+    })
+    # Force an additional same-scope conflict row directly in DB to verify semantic resolution
+    with db_manager.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO memories (user_id, content, content_lower, type, scope, importance, confidence, created_at, updated_at)
+            VALUES (?, ?, ?, 'preference', 'backend_api', 0.2, 0.2, ?, ?)
+            """,
+            (uid, "User prefers PHP for backend services.", "user prefers php for backend services.", utc_now(), utc_now()),
+        )
+
+    fake_mems = load_memories(uid)
+    for idx, m in enumerate(fake_mems):
+        m["semantic_similarity"] = 0.9 if "Python" in m["content"] else 0.85
+
+    with patch("backend.retrieval.semantic_search.semantic_search", return_value=fake_mems):
+        ranked = combined_rerank_search(uid, "Build a backend API service", top_k=5)
+
+    assert len(ranked) == 1
+    assert "Python" in ranked[0]["memory"]["content"]
+
+
+def test_rag_documents_endpoints_and_malformed_docx(tmp_path):
+    doc_file = tmp_path / "sample_guide.txt"
+    doc_file.write_text("FastAPI health check endpoint guide for reliable monitoring.", encoding="utf-8")
+
+    with patch("backend.rag.rag_pipeline.is_gemini_configured", return_value=True), \
+         patch("backend.retrieval.embeddings.get_embeddings", return_value=[[0.5, 0.5, 0.0]]):
+        ing = client.post("/ingest", json={"file_path": str(doc_file)})
+        assert ing.status_code == 200
+        assert ing.json()["success"] is True
+
+    docs_list = client.get("/documents")
+    assert docs_list.status_code == 200
+    assert docs_list.json()["count"] == 1
+    assert docs_list.json()["documents"][0]["filename"] == "sample_guide.txt"
+
+    bad_del = client.delete("/documents/..%2Fetc%2Fpasswd")
+    assert bad_del.status_code in (400, 404)
+
+    ok_del = client.delete("/documents/sample_guide.txt")
+    assert ok_del.status_code == 200
+    assert ok_del.json()["success"] is True
+    assert client.get("/documents").json()["count"] == 0
+
+    # Corrupt DOCX handling
+    corrupt_docx = tmp_path / "broken.docx"
+    corrupt_docx.write_bytes(b"not-a-valid-zip-file")
+    loader = DocumentLoader()
+    try:
+        loader.load(str(corrupt_docx))
+        assert False, "Expected corrupt DOCX to raise an error"
+    except RuntimeError as exc:
+        assert "Corrupt" in str(exc) or "DOCX" in str(exc)
+
+
+def test_learning_contradiction_near_duplicate_and_feedback_limits():
+    fb_store = FeedbackStore()
+    try:
+        fb_store.record_feedback(query="q", response="r", rating="invalid_rating")
+        assert False
+    except ValueError:
+        pass
+
+    opt = SelfLearningOptimizer()
+    opt.history_store.record_proposal(
+        target_weakness="conciseness",
+        proposed_rule="Keep explanations concise and include practical examples when answering technical questions.",
+        rationale="test",
+        validation_results={"baseline_score": 70.0, "candidate_score": 80.0, "improvement": 10.0, "regressions": []},
+        status="accepted",
+    )
+
+    contradictory = opt.validate_candidate_rule(
+        "Keep explanations concise? No, always write detailed multi-page explanations for every question."
+    )
+    assert contradictory["status"] == "rejected"
+    assert "Contradicts" in contradictory["rejection_reason"]
+
+    near_dup = opt.validate_candidate_rule(
+        "Keep explanations concise and include practical examples when answering technical questions"
+    )
+    assert near_dup["status"] == "rejected"
+
+
+def test_security_headers_auth_rate_limiter_cors_and_held_out_body(monkeypatch):
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://app.example.com, http://localhost:5173/")
+    assert get_allowed_origins() == ["https://app.example.com", "http://localhost:5173"]
+
+    monkeypatch.setenv("API_AUTH_TOKEN", "strong-prod-token")
+    assert client.get("/memories/u1").status_code == 401
+    assert client.get("/sessions/u1").status_code == 401
+    assert client.get("/documents").status_code == 401
+    assert client.post("/evaluation/held-out", json={"use_llm_judge": False}).status_code == 401
+
+    headers = {"Authorization": "Bearer strong-prod-token"}
+    held = client.post("/evaluation/held-out", headers=headers, json={"use_llm_judge": False})
+    assert held.status_code == 200
+    assert held.json()["total_cases"] == 60
+    assert held.json()["mode"] == "deterministic_rubric"
+    assert held.headers.get("X-Content-Type-Options") == "nosniff"
+    assert held.headers.get("X-Frame-Options") == "DENY"
+    assert held.headers.get("Referrer-Policy") == "no-referrer"
+
+    # Rate limit enforcement
+    rate_limiter.reset()
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "2")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    assert client.post("/learning/optimize", headers=headers, json={"limit": 5}).status_code == 200
+    assert client.post("/learning/optimize", headers=headers, json={"limit": 5}).status_code == 200
+    limited = client.post("/learning/optimize", headers=headers, json={"limit": 5})
+    assert limited.status_code == 429
+    assert "Retry-After" in limited.headers
+    rate_limiter.reset()
+
+
+def test_legacy_multichunk_rag_migration(tmp_path):
+    rag_json = tmp_path / "rag_legacy.json"
+    rag_json.write_text(
+        json.dumps([
+            {"document_id": "d1", "chunk_id": 0, "source": "notes.txt", "text": "Chunk zero text", "embedding": [0.1, 0.2]},
+            {"document_id": "d1", "chunk_id": 1, "source": "notes.txt", "text": "Chunk one text", "embedding": [0.2, 0.3]},
+        ]),
+        encoding="utf-8",
+    )
+    counts = migrate_json_to_sqlite(rag_file=str(rag_json), backup_dir=str(tmp_path / "bak"))
+    assert counts["chunks"] == 2

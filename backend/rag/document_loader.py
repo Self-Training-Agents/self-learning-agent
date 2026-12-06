@@ -69,6 +69,10 @@ class DocumentLoader:
         """
         try:
             with zipfile.ZipFile(file_path) as docx:
+                info = docx.getinfo("word/document.xml")
+                max_xml_bytes = 40 * 1024 * 1024
+                if info.file_size > max_xml_bytes:
+                    raise ValueError("DOCX XML content exceeds safe decompression size limit")
                 xml_content = docx.read("word/document.xml")
                 tree = ET.fromstring(xml_content)
                 

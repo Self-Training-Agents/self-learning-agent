@@ -1,12 +1,15 @@
+import hmac
 import logging
 import os
 import re
+import threading
 import time
 import uuid
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -19,7 +22,11 @@ from backend.config import (
     GeminiConfigError,
     GeminiRateLimitError,
     GeminiTimeoutError,
+    LOG_LEVEL,
     MAX_INPUT_CHARS,
+    RATE_LIMIT_REQUESTS,
+    RATE_LIMIT_WINDOW_SECONDS,
+    get_allowed_origins,
     is_gemini_configured,
     sanitize_error_message,
 )
@@ -42,7 +49,7 @@ from backend.retrieval.semantic_search import combined_rerank_search
 # ─── Logging Setup ────────────────────────────────────────────────────────────
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("self_learning_agent.api")
@@ -93,18 +100,14 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-    ],
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# ─── Request ID & Structured Logging Middleware ───────────────────────────────
+# ─── Request ID, Security Headers & Structured Logging Middleware ─────────────
 
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):
@@ -117,8 +120,54 @@ async def request_context_middleware(request: Request, call_next):
         raise
     duration_ms = int((time.perf_counter() - start) * 1000)
     response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
     logger.info(f"[{request_id}] {request.method} {request.url.path} -> {response.status_code} ({duration_ms}ms)")
     return response
+
+
+# ─── Sliding-Window Rate Limiter ──────────────────────────────────────────────
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory per-client rate limiter for write/LLM endpoints."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, Deque[float]] = defaultdict(deque)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+    def check(self, key: str) -> None:
+        max_req = int(os.getenv("RATE_LIMIT_REQUESTS", RATE_LIMIT_REQUESTS))
+        window = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", RATE_LIMIT_WINDOW_SECONDS))
+        if max_req <= 0 or window <= 0:
+            return
+
+        now = time.monotonic()
+        cutoff = now - window
+        with self._lock:
+            dq = self._buckets[key]
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= max_req:
+                retry_after = max(1, int(window - (now - dq[0])))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Rate limit exceeded. Please retry later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            dq.append(now)
+
+
+rate_limiter = SlidingWindowRateLimiter()
+
+
+def enforce_rate_limit(request: Request) -> None:
+    client_host = request.client.host if request.client else "unknown"
+    rate_limiter.check(client_host)
 
 
 # ─── Optional API Auth Dependency ─────────────────────────────────────────────
@@ -128,7 +177,7 @@ def verify_api_auth(
     x_api_key: Optional[str] = Header(default=None),
 ) -> None:
     """
-    Enforce Bearer/X-API-Key authentication when API_AUTH_TOKEN is configured.
+    Enforce constant-time Bearer/X-API-Key authentication when API_AUTH_TOKEN is configured.
     When API_AUTH_TOKEN is unset, local demonstration mode remains accessible.
     """
     configured_token = os.getenv("API_AUTH_TOKEN", API_AUTH_TOKEN).strip()
@@ -141,7 +190,7 @@ def verify_api_auth(
     elif authorization and authorization.lower().startswith("bearer "):
         supplied = authorization[7:].strip()
 
-    if supplied != configured_token:
+    if not hmac.compare_digest(supplied.encode("utf-8"), configured_token.encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing authentication credentials.",
@@ -173,6 +222,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 async def http_exception_handler(request: Request, exc: HTTPException):
     return JSONResponse(
         status_code=exc.status_code,
+        headers=exc.headers,
         content={
             "error": "Request Error",
             "detail": sanitize_error_message(exc.detail),
@@ -307,6 +357,11 @@ class OptimizationTriggerResponse(BaseModel):
     message: str
 
 
+class HeldOutEvaluationRequest(BaseModel):
+    use_live_llm: Optional[bool] = None
+    use_llm_judge: Optional[bool] = None
+
+
 # ─── Routes ──────────────────────────────────────────────────────────────────
 
 @app.get("/")
@@ -334,7 +389,7 @@ def health():
     }
 
 
-@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(verify_api_auth)])
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
 def chat(request: ChatRequest):
     """
     Main chat endpoint backed by persistent SQLite sessions, memories, RAG,
@@ -502,7 +557,7 @@ def chat(request: ChatRequest):
 
 # ─── Document Ingestion Endpoint ──────────────────────────────────────────────
 
-@app.post("/ingest", response_model=IngestResponse, dependencies=[Depends(verify_api_auth)])
+@app.post("/ingest", response_model=IngestResponse, dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
 def ingest_document(request: IngestRequest):
     """Safely validate and ingest a document into the SQLite RAG vector store."""
     try:
@@ -524,9 +579,28 @@ def ingest_document(request: IngestRequest):
     )
 
 
+@app.get("/documents", dependencies=[Depends(verify_api_auth)])
+def list_documents():
+    """List all ingested RAG documents and metadata."""
+    docs = rag.list_documents()
+    return {"count": len(docs), "documents": docs}
+
+
+@app.delete("/documents/{filename}", dependencies=[Depends(verify_api_auth)])
+def remove_document(filename: str):
+    """Remove an ingested RAG document and its chunks by filename."""
+    clean_name = (filename or "").strip()
+    if not clean_name or "/" in clean_name or "\\" in clean_name or ".." in clean_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename.")
+    deleted = rag.delete_document(clean_name)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    return {"success": True, "filename": clean_name}
+
+
 # ─── Memory Endpoints ─────────────────────────────────────────────────────────
 
-@app.get("/memories/{user_id}")
+@app.get("/memories/{user_id}", dependencies=[Depends(verify_api_auth)])
 def get_memories(
     user_id: str,
     limit: Optional[int] = Query(default=None, ge=1, le=500),
@@ -623,7 +697,7 @@ def list_feedback(
     }
 
 
-@app.post("/learning/optimize", response_model=OptimizationTriggerResponse, dependencies=[Depends(verify_api_auth)])
+@app.post("/learning/optimize", response_model=OptimizationTriggerResponse, dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
 def trigger_learning_optimization(request: OptimizationTriggerRequest = OptimizationTriggerRequest()):
     """
     Triggers the controlled feedback-driven self-learning optimization pipeline:
@@ -680,7 +754,7 @@ def get_learning_history(
 
 # ─── Session Persistence Endpoints ────────────────────────────────────────────
 
-@app.get("/sessions/{user_id}")
+@app.get("/sessions/{user_id}", dependencies=[Depends(verify_api_auth)])
 def list_user_sessions(
     user_id: str,
     limit: int = Query(default=20, ge=1, le=100),
@@ -699,7 +773,7 @@ def list_user_sessions(
     }
 
 
-@app.get("/sessions/{user_id}/{session_id}")
+@app.get("/sessions/{user_id}/{session_id}", dependencies=[Depends(verify_api_auth)])
 def get_session_messages(user_id: str, session_id: str):
     """Retrieve persisted conversation messages for a specific user session."""
     try:
@@ -798,8 +872,11 @@ def run_live_retrieval_evaluation():
     }
 
 
-@app.post("/evaluation/held-out")
-def run_held_out_evaluation(use_live_llm: Optional[bool] = None):
+@app.post("/evaluation/held-out", dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
+def run_held_out_evaluation(
+    use_live_llm: Optional[bool] = None,
+    request: Optional[HeldOutEvaluationRequest] = Body(default=None),
+):
     """
     Evaluate current active learned guidelines against baseline (no guidance)
     on the independent held-out scenario suite (evaluations/held_out_scenarios.json).
@@ -812,11 +889,18 @@ def run_held_out_evaluation(use_live_llm: Optional[bool] = None):
     with open(held_out_path, "r", encoding="utf-8") as f:
         scenarios = json.load(f)
 
+    effective_llm = use_live_llm
+    if request is not None:
+        if request.use_live_llm is not None:
+            effective_llm = request.use_live_llm
+        elif request.use_llm_judge is not None:
+            effective_llm = request.use_llm_judge
+
     active_rules = learning_history_store.get_active_guidance()
     report = optimizer.response_evaluator.evaluate_held_out_suite(
         scenarios=scenarios,
         active_rules=active_rules,
-        use_live_llm=use_live_llm,
+        use_live_llm=effective_llm,
     )
     report["active_guidance_count"] = len(active_rules)
     report["active_guidance"] = active_rules
