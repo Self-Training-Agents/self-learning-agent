@@ -25,7 +25,6 @@ class LearningHistoryStore:
             ).fetchall()
             return [r["rule_text"] for r in rows if r["rule_text"]]
 
-<<<<<<< HEAD
     def _guidance_row_to_dict(self, row) -> Dict[str, Any]:
         return {
             "rule_id": int(row["rule_id"]),
@@ -38,15 +37,10 @@ class LearningHistoryStore:
 
     def get_guidance_records(self, include_inactive: bool = True) -> List[Dict[str, Any]]:
         """List behavioral guidance records stored in active_guidance."""
-=======
-    def list_guidance(self, active_only: bool = False) -> List[Dict[str, Any]]:
-        """Return structured validated behavioral guidelines with activation status."""
->>>>>>> 63854f8 (fix: complete backend integration and guidance management)
         query = (
             "SELECT rule_id, proposal_id, rule_text, failure_category, is_active, created_at "
             "FROM active_guidance"
         )
-<<<<<<< HEAD
         if not include_inactive:
             query += " WHERE is_active = 1"
         query += " ORDER BY rule_id ASC"
@@ -54,6 +48,10 @@ class LearningHistoryStore:
         with db_manager.read_connection() as conn:
             rows = conn.execute(query).fetchall()
             return [self._guidance_row_to_dict(r) for r in rows]
+
+    def list_guidance(self, active_only: bool = False) -> List[Dict[str, Any]]:
+        """Compatible alias returning structured validated behavioral guidelines with activation status."""
+        return self.get_guidance_records(include_inactive=not active_only)
 
     def set_guidance_active(self, rule_id: int, is_active: bool) -> Optional[Dict[str, Any]]:
         """Activate or deactivate an existing guidance rule by rule_id. Returns None if not found."""
@@ -63,8 +61,7 @@ class LearningHistoryStore:
         next_flag = 1 if is_active else 0
         with db_manager.transaction() as conn:
             existing = conn.execute(
-                "SELECT rule_id, proposal_id, rule_text, failure_category, is_active, created_at "
-                "FROM active_guidance WHERE rule_id = ?",
+                "SELECT rule_id FROM active_guidance WHERE rule_id = ?",
                 (rule_id,),
             ).fetchone()
             if not existing:
@@ -80,47 +77,6 @@ class LearningHistoryStore:
                 (rule_id,),
             ).fetchone()
             return self._guidance_row_to_dict(updated) if updated else None
-=======
-        if active_only:
-            query += " WHERE is_active = 1"
-        query += " ORDER BY rule_id ASC"
-        with db_manager.read_connection() as conn:
-            rows = conn.execute(query).fetchall()
-            return [
-                {
-                    "rule_id": int(r["rule_id"]),
-                    "proposal_id": r["proposal_id"],
-                    "rule_text": r["rule_text"],
-                    "failure_category": r["failure_category"],
-                    "is_active": bool(r["is_active"]),
-                    "created_at": r["created_at"],
-                }
-                for r in rows
-            ]
-
-    def set_guidance_active(self, rule_id: int, is_active: bool) -> Optional[Dict[str, Any]]:
-        """Activate or deactivate an existing validated behavioral guideline by rule_id."""
-        with db_manager.transaction() as conn:
-            cur = conn.execute(
-                "UPDATE active_guidance SET is_active = ? WHERE rule_id = ?",
-                (1 if is_active else 0, int(rule_id)),
-            )
-            if cur.rowcount == 0:
-                return None
-            row = conn.execute(
-                "SELECT rule_id, proposal_id, rule_text, failure_category, is_active, created_at "
-                "FROM active_guidance WHERE rule_id = ?",
-                (int(rule_id),),
-            ).fetchone()
-            return {
-                "rule_id": int(row["rule_id"]),
-                "proposal_id": row["proposal_id"],
-                "rule_text": row["rule_text"],
-                "failure_category": row["failure_category"],
-                "is_active": bool(row["is_active"]),
-                "created_at": row["created_at"],
-            }
->>>>>>> 63854f8 (fix: complete backend integration and guidance management)
 
     def get_rejected_rules(self) -> List[str]:
         """Returns proposed rules that were rejected or inconclusive (never injected)."""
