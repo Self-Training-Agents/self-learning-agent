@@ -110,7 +110,8 @@ describe("Chat component", () => {
         screen.getByRole("button", { name: "Clear chat conversation" })
       ).toBeEnabled();
       expect(fetchSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/\/sessions\/demo_user\/sess_saved_1$/)
+        expect.stringMatching(/\/sessions\/demo_user\/sess_saved_1$/),
+        expect.objectContaining({ headers: expect.any(Object) })
       );
     });
   });

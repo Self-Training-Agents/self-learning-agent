@@ -229,10 +229,12 @@ describe("Shared user selection & stale response protection", () => {
       screen.queryByText("STALE DEMO MEMORY SHOULD NOT RENDER")
     ).not.toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/\/memories\/alice$/)
+      expect.stringMatching(/\/memories\/alice$/),
+      expect.objectContaining({ headers: expect.any(Object) })
     );
     expect(fetchSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/\/memories\/bob$/)
+      expect.stringMatching(/\/memories\/bob$/),
+      expect.objectContaining({ headers: expect.any(Object) })
     );
   }, 15000);
 

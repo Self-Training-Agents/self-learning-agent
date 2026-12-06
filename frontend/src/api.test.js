@@ -98,6 +98,21 @@ describe("buildApiHeaders", () => {
       "Content-Type": "application/json",
       Authorization: "Bearer test-only-token",
     });
+    expect(
+      buildHeadersWithToken({
+        "Content-Type": "application/json",
+        Authorization: "Bearer explicit-caller-token",
+      })
+    ).toEqual({
+      "Content-Type": "application/json",
+      Authorization: "Bearer explicit-caller-token",
+    });
+    expect(
+      buildHeadersWithToken(new Headers({ "X-Request-Trace": "trace-1" }))
+    ).toEqual({
+      "x-request-trace": "trace-1",
+      Authorization: "Bearer test-only-token",
+    });
   });
 });
 

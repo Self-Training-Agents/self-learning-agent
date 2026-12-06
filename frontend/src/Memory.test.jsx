@@ -209,7 +209,8 @@ describe("Memory component", () => {
       screen.queryByText("User prefers Java for competitive programming.")
     ).not.toBeInTheDocument();
     expect(fetchSpy).toHaveBeenLastCalledWith(
-      expect.stringMatching(/\/memories\/alice$/)
+      expect.stringMatching(/\/memories\/alice$/),
+      expect.objectContaining({ headers: expect.any(Object) })
     );
   });
 

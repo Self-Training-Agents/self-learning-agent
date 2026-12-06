@@ -179,7 +179,9 @@ function Evaluation({ userId = "demo_user" }) {
 
       if (backendOnline) {
         const [memResult, learnResult, retResult] = await Promise.allSettled([
-          fetch(API_ENDPOINTS.memories(userId)),
+          fetch(API_ENDPOINTS.memories(userId), {
+            headers: buildApiHeaders(),
+          }),
           fetch(API_ENDPOINTS.learningHistory()),
           fetch(API_ENDPOINTS.evaluationRetrieval()),
         ]);

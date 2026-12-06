@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
-import { API_BASE_URL, API_ENDPOINTS, parseApiError } from "./api";
+import { API_BASE_URL, API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
 import { getCompletedInteractions } from "./interactions";
 
 function Dashboard({
@@ -65,7 +65,9 @@ function Dashboard({
 
       if (isOnline) {
         const [memResult, learnResult] = await Promise.allSettled([
-          fetch(API_ENDPOINTS.memories(userId)),
+          fetch(API_ENDPOINTS.memories(userId), {
+            headers: buildApiHeaders(),
+          }),
           fetch(API_ENDPOINTS.learningHistory()),
         ]);
 

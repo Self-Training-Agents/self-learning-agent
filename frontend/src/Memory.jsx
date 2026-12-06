@@ -102,7 +102,10 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     async function loadData() {
       try {
         const response = await fetch(
-          API_ENDPOINTS.memories(userId.trim())
+          API_ENDPOINTS.memories(userId.trim()),
+          {
+            headers: buildApiHeaders(),
+          }
         );
 
         if (!response.ok) {

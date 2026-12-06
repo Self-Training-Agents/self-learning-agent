@@ -663,7 +663,9 @@ function Chat({
       setSessionsLoading(true);
       setSessionsError(null);
       try {
-        const res = await fetch(API_ENDPOINTS.sessions(requestUserId));
+        const res = await fetch(API_ENDPOINTS.sessions(requestUserId), {
+          headers: buildApiHeaders(),
+        });
         if (ignore || !isMountedRef.current) return;
         if (!res.ok) {
           const detail = await parseApiError(
@@ -709,7 +711,9 @@ function Chat({
     async function loadPersistedSession() {
       setSessionMessagesLoading(true);
       try {
-        const res = await fetch(API_ENDPOINTS.session(userId, sessionId));
+        const res = await fetch(API_ENDPOINTS.session(userId, sessionId), {
+          headers: buildApiHeaders(),
+        });
         if (!res.ok) {
           if (!ignore && res.status !== 404) {
             const detail = await parseApiError(

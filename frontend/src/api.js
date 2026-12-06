@@ -20,8 +20,16 @@ export const API_AUTH_TOKEN = rawAuthToken;
  * VITE_API_AUTH_TOKEN is configured.
  */
 export function buildApiHeaders(extraHeaders = {}) {
-  const headers = { ...extraHeaders };
-  if (API_AUTH_TOKEN) {
+  const headers =
+    extraHeaders instanceof Headers
+      ? Object.fromEntries(extraHeaders.entries())
+      : extraHeaders && typeof extraHeaders === "object"
+      ? { ...extraHeaders }
+      : {};
+  const hasAuthorization = Object.keys(headers).some(
+    (key) => key.toLowerCase() === "authorization"
+  );
+  if (API_AUTH_TOKEN && !hasAuthorization) {
     headers.Authorization = `Bearer ${API_AUTH_TOKEN}`;
   }
   return headers;

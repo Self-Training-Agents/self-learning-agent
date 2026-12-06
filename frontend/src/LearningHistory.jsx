@@ -122,7 +122,9 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
       feedbackRequestSeqRef.current += 1;
       const requestFeedbackSeq = feedbackRequestSeqRef.current;
       const [memResult, histResult, guidResult, fbResult] = await Promise.allSettled([
-        fetch(API_ENDPOINTS.memories(userId.trim())),
+        fetch(API_ENDPOINTS.memories(userId.trim()), {
+          headers: buildApiHeaders(),
+        }),
         fetch(API_ENDPOINTS.learningHistory()),
         fetch(API_ENDPOINTS.learningGuidance()),
         fetch(API_ENDPOINTS.feedback(`?limit=${FEEDBACK_PAGE_SIZE}&offset=0`)),
