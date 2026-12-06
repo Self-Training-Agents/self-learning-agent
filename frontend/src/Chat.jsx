@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback, createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { API_ENDPOINTS, buildApiHeaders } from "./api";
+import { incrementCompletedInteractions } from "./interactions";
 
 const ToastContext = createContext(null);
 
@@ -242,30 +244,273 @@ function generateSessionId() {
   return `session_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 }
 
-function getInitialSessionId() {
+function getSessionStorageKey(userId) {
+  return `agent_active_session_id_${userId || "demo_user"}`;
+}
+
+function getInitialSessionId(userId) {
+  const storageKey = getSessionStorageKey(userId);
   try {
-    const saved = localStorage.getItem("agent_active_session_id");
+    const saved = localStorage.getItem(storageKey);
     if (saved && saved.trim()) return saved.trim();
     const fresh = generateSessionId();
-    localStorage.setItem("agent_active_session_id", fresh);
+    localStorage.setItem(storageKey, fresh);
     return fresh;
   } catch {
     return generateSessionId();
   }
 }
 
-function Chat() {
-  const [sessionId, setSessionId] = useState(getInitialSessionId);
+/**
+ * Safely normalizes /chat response metadata fields without assuming shapes.
+ */
+function normalizeAssistantMeta(data) {
+  const memoriesUsed = Array.isArray(data?.memories_used)
+    ? data.memories_used.filter((m) => typeof m === "string" && m.trim().length > 0)
+    : [];
+
+  const ragChunksUsed = Array.isArray(data?.rag_chunks_used)
+    ? data.rag_chunks_used.filter((c) => typeof c === "string" && c.trim().length > 0)
+    : [];
+
+  const appliedGuidance = Array.isArray(data?.applied_guidance)
+    ? data.applied_guidance.filter((g) => typeof g === "string" && g.trim().length > 0)
+    : [];
+
+  const rawExtracted =
+    data?.memory_extracted && typeof data.memory_extracted === "object"
+      ? data.memory_extracted
+      : null;
+
+  const memoryExtracted =
+    rawExtracted && rawExtracted.should_remember === true
+      ? {
+          content:
+            typeof rawExtracted.content === "string"
+              ? rawExtracted.content.trim()
+              : "",
+          type:
+            typeof rawExtracted.type === "string"
+              ? rawExtracted.type.trim()
+              : "",
+          scope:
+            typeof rawExtracted.scope === "string"
+              ? rawExtracted.scope.trim()
+              : "",
+        }
+      : null;
+
+  return { memoriesUsed, ragChunksUsed, appliedGuidance, memoryExtracted };
+}
+
+/**
+ * Compact, secondary status strip showing retrieved memories, applied guidelines, RAG chunks, and learned memory.
+ */
+function RetrievalMetadata({
+  memoriesUsed = [],
+  ragChunksUsed = [],
+  appliedGuidance = [],
+  memoryExtracted = null,
+  isExpanded = false,
+  onToggle,
+  panelId,
+}) {
+  const safeMemories = Array.isArray(memoriesUsed) ? memoriesUsed : [];
+  const safeRagChunks = Array.isArray(ragChunksUsed) ? ragChunksUsed : [];
+  const safeGuidance = Array.isArray(appliedGuidance) ? appliedGuidance : [];
+  const hasLearnedMemory = Boolean(memoryExtracted);
+
+  if (
+    safeMemories.length === 0 &&
+    safeRagChunks.length === 0 &&
+    safeGuidance.length === 0 &&
+    !hasLearnedMemory
+  ) {
+    return null;
+  }
+
+  return (
+    <div className="mt-3 pt-2.5 border-t border-slate-700/40 text-[11px] sm:text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          {hasLearnedMemory && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+              <svg
+                className="w-3 h-3 shrink-0"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                aria-hidden="true"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth="2"
+                  d="M5 13l4 4L19 7"
+                />
+              </svg>
+              <span>Memory learned</span>
+            </span>
+          )}
+
+          {safeMemories.length > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium bg-teal-500/10 text-teal-300 border border-teal-500/25">
+              <span>
+                {safeMemories.length}{" "}
+                {safeMemories.length === 1 ? "memory" : "memories"} retrieved
+              </span>
+            </span>
+          )}
+
+          {safeGuidance.length > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium bg-purple-500/10 text-purple-300 border border-purple-500/25">
+              <span>
+                {safeGuidance.length} learned{" "}
+                {safeGuidance.length === 1 ? "guideline" : "guidelines"}
+              </span>
+            </span>
+          )}
+
+          {safeRagChunks.length > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium bg-indigo-500/10 text-indigo-300 border border-indigo-500/25">
+              <span>
+                {safeRagChunks.length} RAG{" "}
+                {safeRagChunks.length === 1 ? "chunk" : "chunks"} retrieved
+              </span>
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={isExpanded}
+          aria-controls={panelId}
+          className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-200 px-2 py-0.5 rounded hover:bg-slate-700/50 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-800"
+        >
+          <span>{isExpanded ? "Hide details" : "Details"}</span>
+          <svg
+            className={`w-3.5 h-3.5 transition-transform ${
+              isExpanded ? "rotate-180" : ""
+            }`}
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth="2"
+              d="M19 9l-7 7-7-7"
+            />
+          </svg>
+        </button>
+      </div>
+
+      {isExpanded && (
+        <div
+          id={panelId}
+          className="mt-2.5 rounded-lg bg-slate-900/60 border border-slate-700/60 p-2.5 sm:p-3 space-y-2.5 text-slate-300"
+        >
+          {hasLearnedMemory && (
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-emerald-300 uppercase tracking-wide">
+                <span>Learned Memory</span>
+                {memoryExtracted.type && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 normal-case font-normal">
+                    {memoryExtracted.type.replace(/_/g, " ")}
+                  </span>
+                )}
+                {memoryExtracted.scope && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 normal-case font-normal">
+                    {memoryExtracted.scope}
+                  </span>
+                )}
+              </div>
+              {memoryExtracted.content && (
+                <p className="text-xs text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
+                  {memoryExtracted.content}
+                </p>
+              )}
+            </div>
+          )}
+
+          {safeGuidance.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-semibold text-purple-300 uppercase tracking-wide">
+                Applied Behavioral Guidelines ({safeGuidance.length})
+              </p>
+              <ul className="space-y-1 list-disc list-inside text-xs text-slate-300">
+                {safeGuidance.map((guideline, i) => (
+                  <li
+                    key={i}
+                    className="leading-relaxed break-words [overflow-wrap:anywhere]"
+                  >
+                    {guideline}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {safeMemories.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-semibold text-teal-300 uppercase tracking-wide">
+                Retrieved Memories ({safeMemories.length})
+              </p>
+              <ul className="space-y-1 list-disc list-inside text-xs text-slate-300">
+                {safeMemories.map((memText, i) => (
+                  <li
+                    key={i}
+                    className="leading-relaxed break-words [overflow-wrap:anywhere]"
+                  >
+                    {memText}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {safeRagChunks.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-semibold text-indigo-300 uppercase tracking-wide">
+                RAG Document Context ({safeRagChunks.length})
+              </p>
+              <ul className="space-y-1 list-disc list-inside text-xs text-slate-300">
+                {safeRagChunks.map((chunkText, i) => (
+                  <li
+                    key={i}
+                    className="leading-relaxed break-words [overflow-wrap:anywhere]"
+                  >
+                    {chunkText}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Chat({
+  userId = "demo_user",
+  isActive = true,
+  onInteractionCompleted,
+}) {
+  const [sessionId, setSessionId] = useState(() => getInitialSessionId(userId));
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [expandedContextMap, setExpandedContextMap] = useState({});
 
   const [copiedIndex, setCopiedIndex] = useState(null);
   const [copyErrorIndex, setCopyErrorIndex] = useState(null);
   const [showClearModal, setShowClearModal] = useState(false);
   const [toast, setToast] = useState(null);
+  const [expandedMetaIndices, setExpandedMetaIndices] = useState({});
 
   const messagesEndRef = useRef(null);
   const copyTimeoutRef = useRef(null);
@@ -276,22 +521,24 @@ function Chat() {
   const cancelButtonRef = useRef(null);
   const previouslyFocusedElementRef = useRef(null);
   const inputRef = useRef(null);
+  const abortControllerRef = useRef(null);
+  const isMountedRef = useRef(true);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  const scrollToBottom = (behavior = "smooth") => {
+    messagesEndRef.current?.scrollIntoView({ behavior });
   };
 
   useEffect(() => {
-    scrollToBottom();
-  }, [messages, loading]);
+    if (isActive) {
+      scrollToBottom("smooth");
+    }
+  }, [messages, loading, isActive]);
 
   useEffect(() => {
     let ignore = false;
     async function loadPersistedSession() {
       try {
-        const res = await fetch(
-          `http://127.0.0.1:8000/sessions/demo_user/${encodeURIComponent(sessionId)}`
-        );
+        const res = await fetch(API_ENDPOINTS.session(userId, sessionId));
         if (!res.ok) return;
         const data = await res.json();
         if (!ignore && Array.isArray(data.messages) && data.messages.length > 0) {
@@ -300,10 +547,12 @@ function Chat() {
               ? data.messages.map((m) => ({
                   role: m.role,
                   content: m.content,
+                  createdAt: m.timestamp || m.created_at || undefined,
                   feedbackSubmitted: false,
                   memoriesUsed: [],
                   ragChunksUsed: [],
                   appliedGuidance: [],
+                  memoryExtracted: null,
                 }))
               : prev
           );
@@ -312,14 +561,21 @@ function Chat() {
         // Backend offline; keep clean empty state
       }
     }
-    loadPersistedSession();
+    if (userId && sessionId) {
+      loadPersistedSession();
+    }
     return () => {
       ignore = true;
     };
-  }, [sessionId]);
+  }, [userId, sessionId]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
       if (copyTimeoutRef.current) {
         clearTimeout(copyTimeoutRef.current);
       }
@@ -426,15 +682,15 @@ function Chat() {
     }
     const nextSession = generateSessionId();
     try {
-      localStorage.setItem("agent_active_session_id", nextSession);
+      localStorage.setItem(getSessionStorageKey(userId), nextSession);
     } catch {
       // Ignore storage failures
     }
     setMessages([]);
-    setExpandedContextMap({});
     setSessionId(nextSession);
     setCopiedIndex(null);
     setCopyErrorIndex(null);
+    setExpandedMetaIndices({});
     setError(null);
     setLoading(false);
     setShowClearModal(false);
@@ -512,14 +768,21 @@ function Chat() {
     setMessage("");
     setLoading(true);
 
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
-      const response = await fetch("http://127.0.0.1:8000/chat", {
+      const response = await fetch(API_ENDPOINTS.chat(), {
         method: "POST",
-        headers: {
+        headers: buildApiHeaders({
           "Content-Type": "application/json",
-        },
+        }),
+        signal: controller.signal,
         body: JSON.stringify({
-          user_id: "demo_user",
+          user_id: userId,
           session_id: sessionId,
           message: userMessage,
         }),
@@ -543,17 +806,19 @@ function Chat() {
 
       const data = await response.json();
 
-      // Safely persist completed interaction count in localStorage
-      try {
-        const raw = localStorage.getItem("agent_completed_interactions");
-        const count = parseInt(raw, 10);
-        const nextCount = isNaN(count) ? 1 : count + 1;
-        localStorage.setItem("agent_completed_interactions", String(nextCount));
-      } catch (storageErr) {
-        console.warn("Could not persist interaction count to localStorage:", storageErr);
+      if (!isMountedRef.current || controller.signal.aborted) {
+        return;
+      }
+
+      // Safely persist completed interaction count for the active user
+      if (onInteractionCompleted) {
+        onInteractionCompleted(userId);
+      } else {
+        incrementCompletedInteractions(userId);
       }
 
       const assistantTimestamp = new Date().toISOString();
+      const assistantMeta = normalizeAssistantMeta(data);
 
       setMessages((prev) => [
         ...prev,
@@ -562,9 +827,6 @@ function Chat() {
           content: data.response,
           interactionId: data.interaction_id || null,
           userQuery: userMessage,
-          memoriesUsed: Array.isArray(data.memories_used) ? data.memories_used : [],
-          ragChunksUsed: Array.isArray(data.rag_chunks_used) ? data.rag_chunks_used : [],
-          appliedGuidance: Array.isArray(data.applied_guidance) ? data.applied_guidance : [],
           feedback: null,
           pendingFeedback: null,
           feedbackComment: "",
@@ -572,9 +834,16 @@ function Chat() {
           feedbackLoading: false,
           feedbackError: null,
           createdAt: assistantTimestamp,
+          memoriesUsed: assistantMeta.memoriesUsed,
+          ragChunksUsed: assistantMeta.ragChunksUsed,
+          appliedGuidance: assistantMeta.appliedGuidance,
+          memoryExtracted: assistantMeta.memoryExtracted,
         },
       ]);
     } catch (err) {
+      if (err?.name === "AbortError" || !isMountedRef.current || controller.signal.aborted) {
+        return;
+      }
       console.error("Chat error:", err);
       let errorMessage = err.message || "Unable to connect to the agent backend.";
       if (err.message && err.message.toLowerCase().includes("failed to fetch")) {
@@ -583,7 +852,12 @@ function Chat() {
       }
       setError(errorMessage);
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -637,18 +911,18 @@ function Chat() {
     );
 
     try {
-      const res = await fetch("http://127.0.0.1:8000/feedback", {
+      const res = await fetch(API_ENDPOINTS.feedback(), {
         method: "POST",
-        headers: {
+        headers: buildApiHeaders({
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify({
           interaction_id: targetMsg.interactionId || undefined,
           query: targetMsg.userQuery || "Chat query",
           response: targetMsg.content,
           rating,
           comment: comment || undefined,
-          user_id: "demo_user",
+          user_id: userId,
           session_id: sessionId,
         }),
       });
@@ -715,6 +989,13 @@ function Chat() {
     }
   };
 
+  const toggleMetaDetails = (index) => {
+    setExpandedMetaIndices((prev) => ({
+      ...prev,
+      [index]: !prev[index],
+    }));
+  };
+
   return (
     <ToastContext.Provider value={showToast}>
       <div
@@ -727,9 +1008,12 @@ function Chat() {
             <h1 className="text-2xl sm:text-3xl lg:text-4xl font-bold mb-1 sm:mb-2">
               Chat with Agent
             </h1>
-            <p className="text-slate-400 text-xs sm:text-sm md:text-base">
-              Interact with your self-learning agent.
-            </p>
+            <div className="flex flex-wrap items-center gap-2 text-slate-400 text-xs sm:text-sm md:text-base">
+              <span>Interact with your self-learning agent.</span>
+              <span className="text-[11px] sm:text-xs px-2 py-0.5 rounded-md font-mono bg-slate-900 border border-slate-800 text-teal-300">
+                User: {userId}
+              </span>
+            </div>
           </div>
 
           <button
@@ -795,107 +1079,30 @@ function Chat() {
                     </div>
 
                     {msg.role === "assistant" ? (
-                      <div className="text-sm sm:text-base leading-relaxed text-slate-200 min-w-0 max-w-full break-words [overflow-wrap:anywhere]">
-                        <ReactMarkdown
-                          remarkPlugins={[remarkGfm]}
-                          components={markdownComponents}
-                        >
-                          {msg.content}
-                        </ReactMarkdown>
-                      </div>
+                      <>
+                        <div className="text-sm sm:text-base leading-relaxed text-slate-200 min-w-0 max-w-full break-words [overflow-wrap:anywhere]">
+                          <ReactMarkdown
+                            remarkPlugins={[remarkGfm]}
+                            components={markdownComponents}
+                          >
+                            {msg.content}
+                          </ReactMarkdown>
+                        </div>
+                        <RetrievalMetadata
+                          memoriesUsed={msg.memoriesUsed}
+                          ragChunksUsed={msg.ragChunksUsed}
+                          appliedGuidance={msg.appliedGuidance}
+                          memoryExtracted={msg.memoryExtracted}
+                          isExpanded={Boolean(expandedMetaIndices[index])}
+                          onToggle={() => toggleMetaDetails(index)}
+                          panelId={`retrieval-meta-${index}`}
+                        />
+                      </>
                     ) : (
                       <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm sm:text-base leading-relaxed text-slate-200">
                         {msg.content}
                       </div>
                     )}
-
-                    {/* Applied Memories, Guidelines & RAG Visibility */}
-                    {msg.role === "assistant" &&
-                      ((msg.memoriesUsed && msg.memoriesUsed.length > 0) ||
-                        (msg.appliedGuidance && msg.appliedGuidance.length > 0) ||
-                        (msg.ragChunksUsed && msg.ragChunksUsed.length > 0)) && (
-                        <div className="mt-3 pt-2 border-t border-slate-700/40 text-[11px]">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {msg.memoriesUsed?.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedContextMap((prev) => ({
-                                    ...prev,
-                                    [index]: !prev[index],
-                                  }))
-                                }
-                                className="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 hover:bg-purple-500/25 transition-colors"
-                              >
-                                Memories Applied ({msg.memoriesUsed.length})
-                              </button>
-                            )}
-                            {msg.appliedGuidance?.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedContextMap((prev) => ({
-                                    ...prev,
-                                    [index]: !prev[index],
-                                  }))
-                                }
-                                className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 transition-colors"
-                              >
-                                Learned Guidelines ({msg.appliedGuidance.length})
-                              </button>
-                            )}
-                            {msg.ragChunksUsed?.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedContextMap((prev) => ({
-                                    ...prev,
-                                    [index]: !prev[index],
-                                  }))
-                                }
-                                className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 transition-colors"
-                              >
-                                RAG Context ({msg.ragChunksUsed.length})
-                              </button>
-                            )}
-                          </div>
-
-                          {expandedContextMap[index] && (
-                            <div className="mt-2 rounded-lg bg-slate-900/70 border border-slate-700/60 p-2.5 space-y-2 text-xs text-slate-300">
-                              {msg.memoriesUsed?.length > 0 && (
-                                <div>
-                                  <p className="font-semibold text-purple-300 mb-0.5">Applied Memories:</p>
-                                  <ul className="list-disc list-inside space-y-0.5 text-slate-300">
-                                    {msg.memoriesUsed.map((m, mi) => (
-                                      <li key={mi}>{m}</li>
-                                    ))}
-                                  </ul>
-                                </div>
-                              )}
-                              {msg.appliedGuidance?.length > 0 && (
-                                <div>
-                                  <p className="font-semibold text-emerald-300 mb-0.5">Applied Behavioral Guidelines:</p>
-                                  <ul className="list-disc list-inside space-y-0.5 text-slate-300">
-                                    {msg.appliedGuidance.map((g, gi) => (
-                                      <li key={gi}>{g}</li>
-                                    ))}
-                                  </ul>
-                                </div>
-                              )}
-                              {msg.ragChunksUsed?.length > 0 && (
-                                <div>
-                                  <p className="font-semibold text-cyan-300 mb-0.5">Retrieved RAG Snippets:</p>
-                                  <ul className="list-disc list-inside space-y-0.5 text-slate-400">
-                                    {msg.ragChunksUsed.map((r, ri) => (
-                                      <li key={ri}>{r}</li>
-                                    ))}
-                                  </ul>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
 
                 {/* Actions for assistant responses */}
                 {msg.role === "assistant" && (
@@ -1301,7 +1508,7 @@ function Chat() {
 
           <div
             ref={dialogRef}
-            className="relative w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-slate-900 border border-slate-700/80 rounded-xl p-5 sm:p-6 shadow-2xl z-10 animate-in fade-in duration-150"
+            className="relative w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-slate-900 border border-slate-700/80 rounded-xl p-5 sm:p-6 shadow-2xl z-10 modal-fade-in"
           >
             <div className="flex items-start gap-3 sm:gap-3.5 mb-4">
               <div

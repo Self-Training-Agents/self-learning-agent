@@ -1,7 +1,14 @@
 import { useState, useEffect } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
+import { API_BASE_URL, API_ENDPOINTS } from "./api";
+import { getCompletedInteractions } from "./interactions";
 
-function Dashboard({ onNavigate }) {
+function Dashboard({
+  userId = "demo_user",
+  interactionCount: propInteractionCount,
+  onRefreshInteractions,
+  onNavigate,
+}) {
   const [backendStatus, setBackendStatus] = useState("checking");
   const [backendDetails, setBackendDetails] = useState(null);
   const [memories, setMemories] = useState([]);
@@ -10,6 +17,11 @@ function Dashboard({ onNavigate }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+
+  const interactionCount =
+    typeof propInteractionCount === "number"
+      ? propInteractionCount
+      : getCompletedInteractions(userId);
 
   // ─── Data Fetching with Cancellation Cleanup ──────────────────────────────
   useEffect(() => {
@@ -20,17 +32,17 @@ function Dashboard({ onNavigate }) {
       let detailMsg;
 
       try {
-        const healthRes = await fetch("http://127.0.0.1:8000/health");
+        const healthRes = await fetch(API_ENDPOINTS.health());
         if (healthRes.ok) {
           isOnline = true;
-          detailMsg = "Backend server is online and operational at http://127.0.0.1:8000.";
+          detailMsg = `Backend server is online and operational at ${API_BASE_URL}.`;
         } else {
           isOnline = false;
           detailMsg = `Backend health returned HTTP status ${healthRes.status}.`;
         }
       } catch {
         isOnline = false;
-        detailMsg = "Cannot connect to backend server at http://127.0.0.1:8000. Ensure 'python run.py' is running.";
+        detailMsg = `Cannot connect to backend server at ${API_BASE_URL}. Ensure 'python run.py' is running.`;
       }
 
       let loadedMemories = [];
@@ -39,10 +51,9 @@ function Dashboard({ onNavigate }) {
       let learnErr = null;
 
       if (isOnline) {
-        const userParam = encodeURIComponent("demo_user");
         const [memResult, learnResult] = await Promise.allSettled([
-          fetch(`http://127.0.0.1:8000/memories/${userParam}`),
-          fetch("http://127.0.0.1:8000/learning/history"),
+          fetch(API_ENDPOINTS.memories(userId)),
+          fetch(API_ENDPOINTS.learningHistory()),
         ]);
 
         if (memResult.status === "fulfilled" && memResult.value.ok) {
@@ -86,11 +97,12 @@ function Dashboard({ onNavigate }) {
     return () => {
       ignore = true;
     };
-  }, [refreshTrigger]);
+  }, [userId, refreshTrigger]);
 
   const handleRefresh = () => {
     setLoading(true);
     setBackendStatus("checking");
+    onRefreshInteractions?.();
     setRefreshTrigger((t) => t + 1);
   };
 
@@ -211,13 +223,14 @@ function Dashboard({ onNavigate }) {
           type="button"
           onClick={handleRefresh}
           disabled={loading}
-          className="bg-slate-800 hover:bg-slate-700 disabled:opacity-60 border border-slate-700 text-slate-200 text-xs sm:text-sm font-medium px-4 py-2.5 rounded-lg flex items-center gap-2 transition-colors self-start sm:self-auto shrink-0"
+          className="bg-slate-800 hover:bg-slate-700 disabled:opacity-60 border border-slate-700 text-slate-200 text-xs sm:text-sm font-medium px-4 py-2.5 rounded-lg flex items-center gap-2 transition-colors self-start sm:self-auto shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
         >
           <svg
             className={`w-4 h-4 text-teal-400 ${loading ? "animate-spin" : ""}`}
             fill="none"
             viewBox="0 0 24 24"
             stroke="currentColor"
+            aria-hidden="true"
           >
             <path
               strokeLinecap="round"
@@ -270,7 +283,7 @@ function Dashboard({ onNavigate }) {
           </div>
 
           <span className="text-xs px-2.5 py-1 rounded-md font-mono bg-slate-800 border border-slate-700 text-slate-400 self-start sm:self-auto shrink-0 max-w-full break-all">
-            http://127.0.0.1:8000
+            {API_BASE_URL}
           </span>
         </div>
       </div>
@@ -291,7 +304,7 @@ function Dashboard({ onNavigate }) {
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Persisted backend conversations
+            Persisted conversations • {interactionCount} local ({userId})
           </p>
         </div>
 
@@ -351,7 +364,7 @@ function Dashboard({ onNavigate }) {
             </h3>
           </div>
           <p className="text-xs text-slate-500 mt-2">
-            Memories: {memories.length} | Refined: {totalRefinements}
+            Memories ({userId}): {memories.length} | Refined: {totalRefinements}
           </p>
         </div>
       </div>
@@ -420,11 +433,11 @@ function Dashboard({ onNavigate }) {
           <button
             type="button"
             onClick={() => onNavigate?.("chat")}
-            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between"
+            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
           >
             <div>
               <div className="w-8 h-8 rounded-lg bg-teal-500/15 text-teal-400 border border-teal-500/30 flex items-center justify-center mb-3">
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
                 </svg>
               </div>
@@ -443,11 +456,11 @@ function Dashboard({ onNavigate }) {
           <button
             type="button"
             onClick={() => onNavigate?.("memory")}
-            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between"
+            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
           >
             <div>
               <div className="w-8 h-8 rounded-lg bg-purple-500/15 text-purple-400 border border-purple-500/30 flex items-center justify-center mb-3">
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
                 </svg>
               </div>
@@ -466,11 +479,11 @@ function Dashboard({ onNavigate }) {
           <button
             type="button"
             onClick={() => onNavigate?.("learning")}
-            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between"
+            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
           >
             <div>
               <div className="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-400 border border-amber-500/30 flex items-center justify-center mb-3">
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
               </div>
@@ -489,11 +502,11 @@ function Dashboard({ onNavigate }) {
           <button
             type="button"
             onClick={() => onNavigate?.("evaluation")}
-            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between"
+            className="p-4 rounded-lg bg-slate-800/70 hover:bg-slate-800 border border-slate-700 hover:border-teal-500/50 text-left transition-all group flex flex-col justify-between focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
           >
             <div>
               <div className="w-8 h-8 rounded-lg bg-indigo-500/15 text-indigo-400 border border-indigo-500/30 flex items-center justify-center mb-3">
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
                 </svg>
               </div>
@@ -553,7 +566,7 @@ function Dashboard({ onNavigate }) {
           </div>
         ) : recentActivities.length === 0 ? (
           <div className="rounded-lg bg-slate-800/30 border border-dashed border-slate-700/60 p-6 text-center text-xs text-slate-400">
-            <p className="font-semibold text-slate-300">No knowledge activity recorded yet for demo_user.</p>
+            <p className="font-semibold text-slate-300">No knowledge activity recorded yet for {userId}.</p>
             <p className="mt-1 text-slate-500">
               Start a conversation in the Chat tab; facts and preferences will be extracted and cataloged here automatically.
             </p>

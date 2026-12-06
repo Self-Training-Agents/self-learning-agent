@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
+import { API_BASE_URL, API_ENDPOINTS, buildApiHeaders } from "./api";
 
 function isRetrievalSuccessful(retrievedList, expectedMemory) {
   if (expectedMemory === null || expectedMemory === undefined) {
@@ -11,7 +12,7 @@ function isRetrievalSuccessful(retrievedList, expectedMemory) {
   );
 }
 
-function Evaluation() {
+function Evaluation({ userId = "demo_user" }) {
   // ─── Benchmark Metrics ───────────────────────────────────────────────────
   const metrics = benchmarkData?.metrics || {};
   const scenarios = benchmarkData?.results || [];
@@ -82,7 +83,7 @@ function Evaluation() {
       let retrievalErr = null;
 
       try {
-        const healthRes = await fetch("http://127.0.0.1:8000/health");
+        const healthRes = await fetch(API_ENDPOINTS.health());
         if (healthRes.ok) {
           backendOnline = true;
         }
@@ -91,19 +92,26 @@ function Evaluation() {
       }
 
       if (backendOnline) {
-        const userParam = encodeURIComponent("demo_user");
         const [memResult, learnResult, retResult] = await Promise.allSettled([
-          fetch(`http://127.0.0.1:8000/memories/${userParam}`),
-          fetch("http://127.0.0.1:8000/learning/history"),
-          fetch("http://127.0.0.1:8000/evaluation/retrieval"),
+          fetch(API_ENDPOINTS.memories(userId)),
+          fetch(API_ENDPOINTS.learningHistory()),
+          fetch(API_ENDPOINTS.evaluationRetrieval()),
         ]);
 
         if (memResult.status === "fulfilled" && memResult.value.ok) {
           memoryOk = true;
-          const memData = await memResult.value.json();
-          memoryCount = Array.isArray(memData.memories)
-            ? memData.memories.length
-            : memData.count || 0;
+          try {
+            const memData = await memResult.value.json();
+            memoryCount = Array.isArray(memData.memories)
+              ? memData.memories.length
+              : memData.count || 0;
+          } catch {
+            memoryOk = false;
+            errMessage = "Failed to parse memories response.";
+          }
+        } else if (memResult.status === "fulfilled") {
+          memoryOk = false;
+          errMessage = `Memory API returned status HTTP ${memResult.value.status}`;
         } else {
           memoryOk = false;
           errMessage = "Failed to query memories endpoint.";
@@ -129,8 +137,7 @@ function Evaluation() {
           retrievalErr = "Failed to load live retrieval IR metrics.";
         }
       } else {
-        errMessage =
-          "Cannot connect to backend at http://127.0.0.1:8000. Server is currently offline.";
+        errMessage = `Cannot connect to backend at ${API_BASE_URL}. Server is currently offline.`;
         learnErr = "Learning validation unavailable while backend is offline.";
         retrievalErr = "Live retrieval IR metrics unavailable while backend is offline.";
       }
@@ -156,7 +163,7 @@ function Evaluation() {
     return () => {
       ignore = true;
     };
-  }, [diagTrigger]);
+  }, [userId, diagTrigger]);
 
   const handleRefreshDiag = () => {
     setLoadingDiag(true);
@@ -169,9 +176,9 @@ function Evaluation() {
     setOptimizeStatusMsg(null);
     setLearningEvalError(null);
     try {
-      const res = await fetch("http://127.0.0.1:8000/learning/optimize", {
+      const res = await fetch(API_ENDPOINTS.learningOptimize(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: 10 }),
       });
       const data = await res.json();
@@ -191,9 +198,9 @@ function Evaluation() {
     setHeldOutLoading(true);
     setHeldOutError(null);
     try {
-      const res = await fetch("http://127.0.0.1:8000/evaluation/held-out", {
+      const res = await fetch(API_ENDPOINTS.evaluationHeldOut(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ use_llm_judge: false }),
       });
       const data = await res.json();
@@ -416,7 +423,8 @@ function Evaluation() {
           <button
             type="button"
             onClick={toggleAll}
-            className="text-xs text-teal-400 hover:text-teal-300 font-medium px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors self-start md:self-auto"
+            aria-pressed={allFilteredExpanded}
+            className="text-xs text-teal-400 hover:text-teal-300 font-medium px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors self-start md:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
           >
             {allFilteredExpanded ? "Collapse All" : "Expand All"}
           </button>
@@ -431,6 +439,7 @@ function Evaluation() {
                 fill="none"
                 viewBox="0 0 24 24"
                 stroke="currentColor"
+                aria-hidden="true"
               >
                 <path
                   strokeLinecap="round"
@@ -445,8 +454,21 @@ function Evaluation() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search by ID, query, or description..."
-              className="w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 pr-4 py-2 text-sm text-white placeholder-slate-500 outline-none focus:border-teal-500 transition-colors"
+              aria-label="Search benchmark scenarios"
+              className={`w-full bg-slate-800 border border-slate-700 rounded-lg pl-10 py-2 text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent transition-colors ${
+                searchQuery ? "pr-14" : "pr-4"
+              }`}
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                aria-label="Clear scenario search"
+                className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-white text-xs rounded-r-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+              >
+                Clear
+              </button>
+            )}
           </div>
 
           {/* Filter Pills */}
@@ -475,8 +497,9 @@ function Evaluation() {
                 <button
                   key={f.id}
                   type="button"
+                  aria-pressed={isActive}
                   onClick={() => setActiveFilter(f.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900 ${
                     isActive
                       ? "bg-teal-600 text-white border-teal-500 shadow-sm"
                       : "bg-slate-800 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700/60"
@@ -501,7 +524,7 @@ function Evaluation() {
                 setActiveFilter("all");
                 setSearchQuery("");
               }}
-              className="mt-3 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20"
+              className="mt-3 text-xs font-semibold text-teal-400 hover:text-teal-300 px-3 py-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
             >
               Reset Filters
             </button>
@@ -528,7 +551,9 @@ function Evaluation() {
                   <button
                     type="button"
                     onClick={() => toggleExpand(s.id)}
-                    className="w-full text-left p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-750 transition-colors"
+                    aria-expanded={isExpanded}
+                    aria-controls={`scenario-details-${s.id}`}
+                    className="w-full text-left p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-700/40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-500"
                   >
                     <div className="space-y-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -574,6 +599,7 @@ function Evaluation() {
                         fill="none"
                         viewBox="0 0 24 24"
                         stroke="currentColor"
+                        aria-hidden="true"
                       >
                         <path
                           strokeLinecap="round"
@@ -587,7 +613,10 @@ function Evaluation() {
 
                   {/* Expanded Scenario Details */}
                   {isExpanded && (
-                    <div className="p-4 sm:p-5 pt-0 border-t border-slate-700/50 space-y-4 text-xs sm:text-sm bg-slate-850/50">
+                    <div
+                      id={`scenario-details-${s.id}`}
+                      className="p-4 sm:p-5 pt-0 border-t border-slate-700/50 space-y-4 text-xs sm:text-sm bg-slate-900/40"
+                    >
                       {/* Query & Expected Memory */}
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3">
                         <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-800">
@@ -954,13 +983,14 @@ function Evaluation() {
             type="button"
             onClick={handleRefreshDiag}
             disabled={loadingDiag}
-            className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs sm:text-sm font-medium px-3 py-1.5 rounded-lg flex items-center gap-2 transition-colors self-start sm:self-auto"
+            className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs sm:text-sm font-medium px-3 py-1.5 rounded-lg flex items-center gap-2 transition-colors self-start sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
           >
             <svg
               className={`w-3.5 h-3.5 ${loadingDiag ? "animate-spin" : ""}`}
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
+              aria-hidden="true"
             >
               <path
                 strokeLinecap="round"
@@ -995,8 +1025,8 @@ function Evaluation() {
                   : "Offline / Unreachable"}
               </span>
             </div>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Target: http://127.0.0.1:8000/health
+            <p className="text-[11px] text-slate-500 mt-1 break-all">
+              Target: {API_ENDPOINTS.health()}
             </p>
           </div>
 
@@ -1020,14 +1050,14 @@ function Evaluation() {
                   : "Unavailable"}
               </span>
             </div>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Route: /memories/{encodeURIComponent("demo_user")}
+            <p className="text-[11px] text-slate-500 mt-1 break-all">
+              Route: /memories/{encodeURIComponent(userId)}
             </p>
           </div>
 
           <div className="rounded-lg bg-slate-800/70 border border-slate-700/60 p-4">
             <p className="text-xs text-slate-400 font-medium">
-              Stored Memories (demo_user)
+              Stored Memories ({userId})
             </p>
             <p className="text-xl font-bold mt-1.5 text-teal-400">
               {diagnostics.memoryCount !== null ? diagnostics.memoryCount : "—"}

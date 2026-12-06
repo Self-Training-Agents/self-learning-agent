@@ -9,11 +9,11 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import Any, Deque, Dict, List, Optional
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Path, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from backend.agent.agent import run_agent
 from backend.config import (
@@ -100,7 +100,13 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=get_allowed_origins(),
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5175",
+        "http://127.0.0.1:5175",
+        "http://localhost:3000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -354,6 +360,31 @@ class OptimizationTriggerRequest(BaseModel):
 class OptimizationTriggerResponse(BaseModel):
     success: bool
     proposal: Optional[Dict[str, Any]] = None
+    message: str
+
+
+class GuidanceRecord(BaseModel):
+    rule_id: int
+    proposal_id: Optional[str] = None
+    rule_text: str
+    failure_category: str
+    is_active: bool
+    created_at: str
+
+
+class GuidanceListResponse(BaseModel):
+    total: int
+    active_count: int
+    guidance: List[GuidanceRecord] = Field(default_factory=list)
+
+
+class GuidanceStatusUpdateRequest(BaseModel):
+    is_active: StrictBool
+
+
+class GuidanceStatusUpdateResponse(BaseModel):
+    success: bool
+    rule: GuidanceRecord
     message: str
 
 
@@ -752,6 +783,49 @@ def get_learning_history(
     }
 
 
+@app.get("/learning/guidance", response_model=GuidanceListResponse)
+def list_guidance_records(
+    active_only: bool = Query(default=False),
+):
+    """List learned behavioral guidance rules stored in active_guidance with activation state."""
+    records = learning_history_store.get_guidance_records(include_inactive=not active_only)
+    active_count = sum(1 for r in records if r.get("is_active"))
+    return GuidanceListResponse(
+        total=len(records),
+        active_count=active_count,
+        guidance=records,
+    )
+
+
+@app.patch(
+    "/learning/guidance/{rule_id}",
+    response_model=GuidanceStatusUpdateResponse,
+    dependencies=[Depends(verify_api_auth)],
+)
+def update_guidance_status(
+    request: GuidanceStatusUpdateRequest,
+    rule_id: int = Path(..., ge=1),
+):
+    """Activate or deactivate an existing behavioral guidance rule by rule_id."""
+    try:
+        updated = learning_history_store.set_guidance_active(rule_id, request.is_active)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Guidance rule {rule_id} not found.",
+        )
+
+    state_label = "activated" if updated["is_active"] else "deactivated"
+    return GuidanceStatusUpdateResponse(
+        success=True,
+        rule=updated,
+        message=f"Guidance rule {rule_id} {state_label}.",
+    )
+
+
 # ─── Session Persistence Endpoints ────────────────────────────────────────────
 
 @app.get("/sessions/{user_id}", dependencies=[Depends(verify_api_auth)])
@@ -870,10 +944,11 @@ def run_live_retrieval_evaluation():
     }
 
 
-@app.post("/evaluation/held-out", dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
+@app.post("/evaluation/held-out", dependencies=[Depends(verify_api_auth)])
 def run_held_out_evaluation(
-    use_live_llm: Optional[bool] = None,
     request: Optional[HeldOutEvaluationRequest] = Body(default=None),
+    use_live_llm: Optional[bool] = Query(default=None),
+    use_llm_judge: Optional[bool] = Query(default=None),
 ):
     """
     Evaluate current active learned guidelines against baseline (no guidance)
@@ -887,18 +962,20 @@ def run_held_out_evaluation(
     with open(held_out_path, "r", encoding="utf-8") as f:
         scenarios = json.load(f)
 
-    effective_llm = use_live_llm
+    effective_use_live_llm: Optional[bool] = None
     if request is not None:
         if request.use_live_llm is not None:
-            effective_llm = request.use_live_llm
+            effective_use_live_llm = request.use_live_llm
         elif request.use_llm_judge is not None:
-            effective_llm = request.use_llm_judge
+            effective_use_live_llm = request.use_llm_judge
+    if effective_use_live_llm is None:
+        effective_use_live_llm = use_live_llm if use_live_llm is not None else use_llm_judge
 
     active_rules = learning_history_store.get_active_guidance()
     report = optimizer.response_evaluator.evaluate_held_out_suite(
         scenarios=scenarios,
         active_rules=active_rules,
-        use_live_llm=effective_llm,
+        use_live_llm=effective_use_live_llm,
     )
     report["active_guidance_count"] = len(active_rules)
     report["active_guidance"] = active_rules

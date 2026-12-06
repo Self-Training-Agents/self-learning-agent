@@ -326,3 +326,286 @@ def test_accepted_guidance_enters_subsequent_chat_prompts():
     assert fb_list.status_code == 200
     assert fb_list.json()["total"] == 1
     assert fb_list.json()["stats"]["negative_feedback"] == 1
+
+
+# ─── 6. Active Guidance Listing, Rollback & Validation APIs ──────────────────
+
+def test_learning_history_guidance_management_store(tmp_path):
+    store = LearningHistoryStore(file_path=str(tmp_path / "hist_mgr.json"))
+    proposal = store.record_proposal(
+        target_weakness="Contest language mismatch",
+        proposed_rule="Always check competitive programming preferences for contest questions.",
+        rationale="Improves contest adherence.",
+        validation_results={"baseline_score": 70.0, "candidate_score": 82.0, "improvement": 12.0},
+        status="accepted",
+        feedback_ids=["fb_mgr_1"],
+        failure_category="preference_conflict",
+    )
+
+    records = store.get_guidance_records()
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["rule_id"] >= 1
+    assert rec["proposal_id"] == proposal["proposal_id"]
+    assert rec["rule_text"] == "Always check competitive programming preferences for contest questions."
+    assert rec["failure_category"] == "preference_conflict"
+    assert rec["is_active"] is True
+    assert rec["created_at"]
+
+    # Deactivate existing rule
+    deactivated = store.set_guidance_active(rec["rule_id"], False)
+    assert deactivated is not None
+    assert deactivated["is_active"] is False
+    assert store.get_active_guidance() == []
+    assert store.get_guidance_records(include_inactive=False) == []
+    assert len(store.get_guidance_records(include_inactive=True)) == 1
+
+    # Reactivate deactivated rule
+    reactivated = store.set_guidance_active(rec["rule_id"], True)
+    assert reactivated is not None
+    assert reactivated["is_active"] is True
+    assert store.get_active_guidance() == [rec["rule_text"]]
+
+    # Nonexistent and invalid rule_id checks
+    assert store.set_guidance_active(99999, False) is None
+    with pytest.raises(ValueError):
+        store.set_guidance_active(0, False)
+    with pytest.raises(ValueError):
+        store.set_guidance_active(-1, True)
+
+
+def test_guidance_endpoints_lifecycle_and_validation():
+    fb_res = client.post("/feedback", json={
+        "query": "Solve a Codeforces graph problem",
+        "response": "Here is Python code.",
+        "rating": "negative",
+        "comment": "I prefer Java for competitive programming.",
+    })
+    assert fb_res.status_code == 200
+
+    with patch("backend.learning.self_learning.is_gemini_configured", return_value=False):
+        opt_res = client.post("/learning/optimize", json={"limit": 10})
+    assert opt_res.status_code == 200
+    assert opt_res.json()["proposal"]["status"] == "accepted"
+
+    # List all guidance records
+    list_res = client.get("/learning/guidance")
+    assert list_res.status_code == 200
+    list_data = list_res.json()
+    assert list_data["total"] == 1
+    assert list_data["active_count"] == 1
+    rule = list_data["guidance"][0]
+    rule_id = rule["rule_id"]
+    assert set(rule.keys()) == {
+        "rule_id",
+        "proposal_id",
+        "rule_text",
+        "failure_category",
+        "is_active",
+        "created_at",
+    }
+    assert rule["is_active"] is True
+
+    # Deactivate via PATCH -> excluded from active_only list & prompt injection
+    patch_off = client.patch(f"/learning/guidance/{rule_id}", json={"is_active": False})
+    assert patch_off.status_code == 200
+    off_data = patch_off.json()
+    assert off_data["success"] is True
+    assert off_data["rule"]["is_active"] is False
+
+    active_only_res = client.get("/learning/guidance?active_only=true")
+    assert active_only_res.status_code == 200
+    assert active_only_res.json()["total"] == 0
+    assert active_only_res.json()["guidance"] == []
+
+    all_after_off = client.get("/learning/guidance")
+    assert all_after_off.status_code == 200
+    assert all_after_off.json()["total"] == 1
+    assert all_after_off.json()["active_count"] == 0
+
+    with patch("backend.main.is_gemini_configured", return_value=True), \
+         patch("backend.main.extract_memory", return_value={"should_remember": False}), \
+         patch("backend.main.run_agent", return_value="Test response without rule."):
+        chat_off = client.post("/chat", json={"user_id": "e2e_user", "message": "Solve a Codeforces problem."})
+        assert chat_off.status_code == 200
+        assert chat_off.json()["applied_guidance"] == []
+
+    # Reactivate via PATCH -> restored to active list & prompt injection
+    patch_on = client.patch(f"/learning/guidance/{rule_id}", json={"is_active": True})
+    assert patch_on.status_code == 200
+    assert patch_on.json()["rule"]["is_active"] is True
+
+    with patch("backend.main.is_gemini_configured", return_value=True), \
+         patch("backend.main.extract_memory", return_value={"should_remember": False}), \
+         patch("backend.main.run_agent", return_value="Test response with rule."):
+        chat_on = client.post("/chat", json={"user_id": "e2e_user", "message": "Solve another Codeforces problem."})
+        assert chat_on.status_code == 200
+        assert chat_on.json()["applied_guidance"] == [rule["rule_text"]]
+
+    # Nonexistent & invalid requests
+    missing_res = client.patch("/learning/guidance/99999", json={"is_active": False})
+    assert missing_res.status_code == 404
+
+    zero_res = client.patch("/learning/guidance/0", json={"is_active": False})
+    assert zero_res.status_code == 422
+
+    bad_id_res = client.patch("/learning/guidance/not-an-id", json={"is_active": False})
+    assert bad_id_res.status_code == 422
+
+    bad_body_res = client.patch(f"/learning/guidance/{rule_id}", json={"is_active": "invalid"})
+    assert bad_body_res.status_code == 422
+
+
+def _seed_accepted_guidance_rules(rules):
+    store = LearningHistoryStore()
+    for idx, (rule_text, category) in enumerate(rules, start=1):
+        store.record_proposal(
+            target_weakness=f"Target weakness {idx}",
+            proposed_rule=rule_text,
+            rationale=f"Validated rationale {idx}",
+            validation_results={"baseline_score": 70.0, "candidate_score": 82.0, "improvement": 12.0},
+            status="accepted",
+            feedback_ids=[f"fb_seed_{idx}"],
+            failure_category=category,
+        )
+    return store.get_guidance_records()
+
+
+def test_guidance_patch_authentication(monkeypatch):
+    records = _seed_accepted_guidance_rules([
+        ("Always honor competitive programming language preferences.", "preference_conflict"),
+    ])
+    rule_id = records[0]["rule_id"]
+
+    monkeypatch.setenv("API_AUTH_TOKEN", "guidance-secret-token")
+
+    # Missing credentials -> 401 and rule remains active
+    missing_auth = client.patch(f"/learning/guidance/{rule_id}", json={"is_active": False})
+    assert missing_auth.status_code == 401
+    assert LearningHistoryStore().get_guidance_records()[0]["is_active"] is True
+
+    # Invalid Bearer token -> 401
+    bad_bearer = client.patch(
+        f"/learning/guidance/{rule_id}",
+        headers={"Authorization": "Bearer wrong-token"},
+        json={"is_active": False},
+    )
+    assert bad_bearer.status_code == 401
+
+    # Invalid X-API-Key -> 401
+    bad_key = client.patch(
+        f"/learning/guidance/{rule_id}",
+        headers={"X-API-Key": "wrong-token"},
+        json={"is_active": False},
+    )
+    assert bad_key.status_code == 401
+    assert LearningHistoryStore().get_guidance_records()[0]["is_active"] is True
+
+    # Valid Bearer token -> 200 (deactivates rule)
+    ok_bearer = client.patch(
+        f"/learning/guidance/{rule_id}",
+        headers={"Authorization": "Bearer guidance-secret-token"},
+        json={"is_active": False},
+    )
+    assert ok_bearer.status_code == 200
+    assert ok_bearer.json()["success"] is True
+    assert ok_bearer.json()["rule"]["is_active"] is False
+
+    # Valid X-API-Key -> 200 (reactivates rule)
+    ok_key = client.patch(
+        f"/learning/guidance/{rule_id}",
+        headers={"X-API-Key": "guidance-secret-token"},
+        json={"is_active": True},
+    )
+    assert ok_key.status_code == 200
+    assert ok_key.json()["success"] is True
+    assert ok_key.json()["rule"]["is_active"] is True
+
+
+def test_guidance_patch_strict_boolean_validation():
+    records = _seed_accepted_guidance_rules([
+        ("Verify explicit formatting constraints before replying.", "constraint_violation"),
+    ])
+    rule_id = records[0]["rule_id"]
+
+    invalid_payloads = [
+        {"is_active": "true"},
+        {"is_active": "false"},
+        {"is_active": 1},
+        {"is_active": 0},
+        {"is_active": None},
+        {},
+    ]
+    for payload in invalid_payloads:
+        res = client.patch(f"/learning/guidance/{rule_id}", json=payload)
+        assert res.status_code == 422, f"Expected 422 for payload {payload!r}, got {res.status_code}"
+
+    # State remains unchanged
+    current = client.get("/learning/guidance").json()
+    assert current["total"] == 1
+    assert current["active_count"] == 1
+    assert current["guidance"][0]["is_active"] is True
+
+
+def test_guidance_patch_isolates_single_rule_and_is_idempotent():
+    rule_1_text = "Always honor competitive programming language preferences."
+    rule_2_text = "Do not leak unrelated personal hobbies in factual answers."
+    records = _seed_accepted_guidance_rules([
+        (rule_1_text, "preference_conflict"),
+        (rule_2_text, "irrelevant_memory_leakage"),
+    ])
+    assert len(records) == 2
+    rule_1_id = records[0]["rule_id"]
+    rule_2_id = records[1]["rule_id"]
+
+    # Idempotent activation when already active
+    idem_on = client.patch(f"/learning/guidance/{rule_1_id}", json={"is_active": True})
+    assert idem_on.status_code == 200
+    assert idem_on.json()["success"] is True
+    assert idem_on.json()["rule"]["is_active"] is True
+
+    # Deactivate only rule 1 -> rule 2 stays active and injected into /chat
+    off_1 = client.patch(f"/learning/guidance/{rule_1_id}", json={"is_active": False})
+    assert off_1.status_code == 200
+    assert off_1.json()["rule"]["is_active"] is False
+
+    all_res = client.get("/learning/guidance").json()
+    assert all_res["total"] == 2
+    assert all_res["active_count"] == 1
+    by_id = {item["rule_id"]: item for item in all_res["guidance"]}
+    assert by_id[rule_1_id]["is_active"] is False
+    assert by_id[rule_2_id]["is_active"] is True
+
+    active_only = client.get("/learning/guidance?active_only=true").json()
+    assert active_only["total"] == 1
+    assert active_only["active_count"] == 1
+    assert [r["rule_id"] for r in active_only["guidance"]] == [rule_2_id]
+
+    with patch("backend.main.is_gemini_configured", return_value=True), \
+         patch("backend.main.extract_memory", return_value={"should_remember": False}), \
+         patch("backend.main.run_agent", return_value="Isolated guidance response."):
+        chat_res = client.post("/chat", json={"user_id": "iso_user", "message": "Explain TCP vs UDP."})
+        assert chat_res.status_code == 200
+        assert chat_res.json()["applied_guidance"] == [rule_2_text]
+
+    # Idempotent deactivation when already inactive (rule 2 still unaffected)
+    idem_off = client.patch(f"/learning/guidance/{rule_1_id}", json={"is_active": False})
+    assert idem_off.status_code == 200
+    assert idem_off.json()["success"] is True
+    assert idem_off.json()["rule"]["is_active"] is False
+
+    after_idem_off = client.get("/learning/guidance").json()
+    assert after_idem_off["active_count"] == 1
+    assert {r["rule_id"]: r["is_active"] for r in after_idem_off["guidance"]} == {
+        rule_1_id: False,
+        rule_2_id: True,
+    }
+
+    # Reactivate rule 1 -> both active again
+    on_1 = client.patch(f"/learning/guidance/{rule_1_id}", json={"is_active": True})
+    assert on_1.status_code == 200
+    assert on_1.json()["rule"]["is_active"] is True
+
+    final_res = client.get("/learning/guidance").json()
+    assert final_res["active_count"] == 2
+    assert set(LearningHistoryStore().get_active_guidance()) == {rule_1_text, rule_2_text}
