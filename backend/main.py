@@ -816,8 +816,6 @@ def run_live_retrieval_evaluation():
     import json
     import tempfile
     from backend.evaluation.metrics import evaluate_retrieval
-    from backend.retrieval.baseline_retrieval import search_memories_baseline
-    from backend.retrieval.contextual_retrieval import detect_context, keyword_matches, CONTEXT_MAP, meaningful_words
 
     scenarios = optimizer.evaluator.load_scenarios()
     if not scenarios:

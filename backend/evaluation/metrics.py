@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Sequence, Set
 
 
 def precision_at_k(retrieved: Sequence[str], relevant: Set[str], k: int) -> float:

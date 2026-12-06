@@ -1,4 +1,4 @@
-from backend.memory.memory_store import load_memories, mark_memory_used
+from backend.memory.memory_store import load_memories
 
 STOP_WORDS = {
     "a",

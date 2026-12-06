@@ -91,19 +91,21 @@ class DocumentLoader:
 
     def _load_pdf(self, file_path: str) -> str:
         """
-        PDF extraction requires complex layout algorithms not present in the standard library.
-        Attempts to use PyPDF2 if installed, otherwise safely aborts to prevent bloat.
+        Extracts text from a PDF file using pypdf or PyPDF2 if installed;
+        otherwise raises ImportError with install guidance.
         """
-        try:
-            import PyPDF2
-            with open(file_path, "rb") as f:
-                reader = PyPDF2.PdfReader(f)
-                return "\n".join([page.extract_text() or "" for page in reader.pages])
-        except ImportError:
-            raise ImportError(
-                "PDF extraction requires an external library to avoid unnecessary bloat. "
-                "Please run: 'pip install PyPDF2' if you need PDF support."
-            )
+        for mod_name in ("pypdf", "PyPDF2"):
+            try:
+                pdf_mod = __import__(mod_name)
+                with open(file_path, "rb") as f:
+                    reader = pdf_mod.PdfReader(f)
+                    return "\n".join([page.extract_text() or "" for page in reader.pages])
+            except ImportError:
+                continue
+        raise ImportError(
+            "PDF extraction requires 'pypdf' or 'PyPDF2'. "
+            "Install one with: pip install pypdf"
+        )
 
 
 if __name__ == "__main__":
