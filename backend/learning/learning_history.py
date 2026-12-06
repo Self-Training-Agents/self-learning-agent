@@ -87,10 +87,10 @@ class LearningHistoryStore:
         """Check if an identical rule was already accepted or rejected previously."""
         if not proposed_rule or not proposed_rule.strip():
             return None
-        target = proposed_rule.strip().lower()
+        target = " ".join(proposed_rule.strip().lower().split())
         with db_manager.read_connection() as conn:
             row = conn.execute(
-                "SELECT status FROM learning_proposals WHERE LOWER(proposed_rule) = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT status FROM learning_proposals WHERE LOWER(TRIM(proposed_rule)) = ? ORDER BY created_at DESC LIMIT 1",
                 (target,),
             ).fetchone()
             return row["status"] if row else None

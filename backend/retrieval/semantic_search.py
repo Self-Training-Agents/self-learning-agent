@@ -176,4 +176,16 @@ def combined_rerank_search(
         })
 
     final_results.sort(key=lambda x: x["final_score"], reverse=True)
-    return final_results[:top_k]
+
+    # Deduplicate/resolve conflicting memories sharing the same (type, scope), keeping highest final_score
+    deduped_results = []
+    seen_scope_keys = set()
+    for item in final_results:
+        mem = item["memory"]
+        key = (str(mem.get("type", "")).strip().lower(), str(mem.get("scope", "")).strip().lower())
+        if key in seen_scope_keys:
+            continue
+        seen_scope_keys.add(key)
+        deduped_results.append(item)
+
+    return deduped_results[:top_k]

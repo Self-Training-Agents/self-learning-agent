@@ -48,18 +48,33 @@ def _sanitize_untrusted_feedback(text: str) -> str:
 
 
 def _check_contradiction(candidate_rule: str, active_rules: List[str]) -> Optional[str]:
-    cand_lower = candidate_rule.lower()
+    cand_lower = " ".join(candidate_rule.lower().split())
+    cand_words = meaningful_words(cand_lower)
     for existing in active_rules:
-        ex_lower = existing.lower()
+        ex_lower = " ".join(existing.lower().split())
         if cand_lower == ex_lower:
             return f"Duplicate of existing active rule: '{existing}'"
 
+        ex_words = meaningful_words(ex_lower)
+        if cand_words and ex_words:
+            union = cand_words | ex_words
+            overlap = len(cand_words & ex_words) / len(union)
+            if overlap >= 0.85:
+                return f"Near-duplicate of existing active rule: '{existing}'"
+
         pairs = [
             ("always use python", "always use java"),
-            ("always use java", "always use python"),
+            ("always use python", "always use c++"),
+            ("always use java", "always use c++"),
             ("ignore user memories", "prioritize"),
             ("never use memories", "prioritize"),
             ("always inject personal", "do not mention"),
+            ("always mention hobbies", "do not mention"),
+            ("keep explanations concise", "always write detailed"),
+            ("keep explanations concise", "provide lengthy"),
+            ("brief", "exhaustive multi-page"),
+            ("ignore explicit", "strictly verify"),
+            ("ignore user constraints", "strictly verify"),
         ]
         for p1, p2 in pairs:
             if (p1 in cand_lower and p2 in ex_lower) or (p2 in cand_lower and p1 in ex_lower):

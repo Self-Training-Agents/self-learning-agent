@@ -4,7 +4,7 @@ import logging
 import os
 from typing import List, Dict, Any, Optional
 
-from backend.config import is_gemini_configured, MAX_INGEST_BYTES, INGEST_ALLOWED_DIR
+from backend.config import is_gemini_configured, MAX_INGEST_BYTES, INGEST_ALLOWED_DIR, sanitize_error_message
 from backend.db.database import db_manager, utc_now
 from backend.rag.document_loader import DocumentLoader
 from backend.rag.chunker import TextChunker
@@ -154,7 +154,7 @@ class RAGPipeline:
         try:
             vectors = get_embeddings(texts_to_embed)
         except Exception as e:
-            logger.error(f"Error generating embeddings for {file_path}: {e}")
+            logger.error(f"Error generating embeddings for {file_path}: {sanitize_error_message(e)}")
             return False
 
         now = utc_now()
@@ -199,6 +199,8 @@ class RAGPipeline:
         """
         if not query_text or not query_text.strip():
             return []
+        top_k = max(1, int(top_k))
+        top_n_candidates = max(top_k, int(top_n_candidates))
 
         chunks = self._load_chunks_from_db()
         if not chunks:
@@ -214,7 +216,7 @@ class RAGPipeline:
         try:
             query_vector = get_embedding(query_text)
         except Exception as e:
-            logger.warning(f"Error generating query embedding ({e}); falling back to text matching.")
+            logger.warning(f"Error generating query embedding ({sanitize_error_message(e)}); falling back to text matching.")
             return self._fallback_text_query(query_text, chunks, top_k)
 
         scored_chunks = []

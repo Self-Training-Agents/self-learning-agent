@@ -5,11 +5,21 @@ import tempfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from backend.config import MAX_MEMORIES_PER_USER
 from backend.db.database import db_manager, utc_now
 
 logger = logging.getLogger("self_learning_agent.memory")
 
 MEMORY_FILE = "data/memory.json"
+
+
+def _safe_unit_float(value: Any, default: float = 0.5) -> float:
+    """Safely parse and clamp float score to [0.0, 1.0]."""
+    try:
+        parsed = float(value)
+    except (ValueError, TypeError):
+        parsed = default
+    return max(0.0, min(1.0, parsed))
 
 
 def current_timestamp() -> str:
@@ -108,8 +118,8 @@ def save_memory(user_id: str, memory: Dict[str, Any], file_path: Optional[str] =
     now = utc_now()
     mem_type = str(memory.get("type", "preference")).strip() or "preference"
     mem_scope = str(memory.get("scope", "general")).strip() or "general"
-    importance = max(0.0, min(1.0, float(memory.get("importance", 0.5))))
-    confidence = max(0.0, min(1.0, float(memory.get("confidence", importance))))
+    importance = _safe_unit_float(memory.get("importance", 0.5), 0.5)
+    confidence = _safe_unit_float(memory.get("confidence", importance), importance)
 
     if file_path:
         return _save_memory_json(clean_uid, {
@@ -173,7 +183,7 @@ def save_memory(user_id: str, memory: Dict[str, Any], file_path: Optional[str] =
                 )
                 return True
 
-        # 3. Insert new memory
+        # 3. Insert new memory (enforcing per-user cap to prevent unbounded memory growth)
         conn.execute(
             """
             INSERT INTO memories (
@@ -193,6 +203,28 @@ def save_memory(user_id: str, memory: Dict[str, Any], file_path: Optional[str] =
                 now,
             ),
         )
+
+        cap = int(os.getenv("MAX_MEMORIES_PER_USER", MAX_MEMORIES_PER_USER))
+        if cap > 0:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM memories WHERE user_id = ?",
+                (clean_uid,),
+            ).fetchone()
+            total = int(cnt_row["cnt"]) if cnt_row else 0
+            if total > cap:
+                excess = total - cap
+                conn.execute(
+                    """
+                    DELETE FROM memories
+                    WHERE id IN (
+                        SELECT id FROM memories
+                        WHERE user_id = ?
+                        ORDER BY importance ASC, COALESCE(last_used_at, updated_at) ASC, id ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (clean_uid, excess),
+                )
         return True
 
 

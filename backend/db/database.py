@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import sqlite3
@@ -25,11 +24,12 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     user_id TEXT NOT NULL,
     messages_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, session_id),
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
 
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS interactions (
     latency_ms INTEGER,
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+    FOREIGN KEY (user_id, session_id) REFERENCES sessions(user_id, session_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS memories (
@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS document_chunks (
 
 CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories(user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_type_scope ON memories(user_id, type, scope);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_updated ON sessions(user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_interactions_user_session ON interactions(user_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_feedback_rating ON feedback(rating);
 CREATE INDEX IF NOT EXISTS idx_feedback_user_id ON feedback(user_id);
@@ -214,10 +215,83 @@ class DatabaseManager:
                         "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                         (1, "initial_sqlite_schema", utc_now()),
                     )
+                self._migrate_composite_session_pk_if_needed(conn)
                 conn.commit()
                 self._initialized_paths.add(target)
             finally:
                 conn.close()
+
+    def _migrate_composite_session_pk_if_needed(self, conn: sqlite3.Connection) -> None:
+        """
+        Upgrade legacy single-column `sessions(session_id PK)` tables cleanly to
+        `sessions(PRIMARY KEY(user_id, session_id))` so two users using the same
+        session_id (e.g., 'default') never collide, without losing any existing rows.
+        """
+        cols = conn.execute("PRAGMA table_info(sessions)").fetchall()
+        pk_cols = {c["name"]: c["pk"] for c in cols}
+        if pk_cols.get("user_id", 0) > 0:
+            # Already composite PK
+            cur = conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE version = 3")
+            if cur.fetchone()[0] == 0:
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                    (3, "composite_user_session_pk", utc_now()),
+                )
+            return
+
+        # Temporarily disable FK checks during atomic table rebuild (preserves interactions/feedback FKs)
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE sessions_v3 (
+                    session_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    messages_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, session_id),
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+                );
+                INSERT OR IGNORE INTO sessions_v3 (session_id, user_id, messages_json, created_at, updated_at)
+                SELECT session_id, user_id, messages_json, created_at, updated_at FROM sessions;
+                DROP TABLE sessions;
+                ALTER TABLE sessions_v3 RENAME TO sessions;
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_updated ON sessions(user_id, updated_at DESC);
+
+                CREATE TABLE interactions_v3 (
+                    interaction_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    query TEXT NOT NULL,
+                    response TEXT NOT NULL,
+                    memories_used_json TEXT NOT NULL DEFAULT '[]',
+                    rag_chunks_used_json TEXT NOT NULL DEFAULT '[]',
+                    applied_guidance_json TEXT NOT NULL DEFAULT '[]',
+                    latency_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+                    FOREIGN KEY (user_id, session_id) REFERENCES sessions(user_id, session_id) ON DELETE CASCADE
+                );
+                INSERT OR IGNORE INTO interactions_v3 (
+                    interaction_id, user_id, session_id, query, response,
+                    memories_used_json, rag_chunks_used_json, applied_guidance_json,
+                    latency_ms, created_at
+                )
+                SELECT interaction_id, user_id, session_id, query, response,
+                       memories_used_json, rag_chunks_used_json, applied_guidance_json,
+                       latency_ms, created_at FROM interactions;
+                DROP TABLE interactions;
+                ALTER TABLE interactions_v3 RENAME TO interactions;
+                CREATE INDEX IF NOT EXISTS idx_interactions_user_session ON interactions(user_id, session_id);
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                (3, "composite_user_session_pk", utc_now()),
+            )
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
 
     @contextmanager
     def transaction(self, db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
@@ -267,7 +341,7 @@ class DatabaseManager:
                 """
                 INSERT INTO sessions (session_id, user_id, messages_json, created_at, updated_at)
                 VALUES (?, ?, '[]', ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET updated_at = excluded.updated_at
+                ON CONFLICT(user_id, session_id) DO UPDATE SET updated_at = excluded.updated_at
                 """,
                 (session_id, user_id, now, now),
             )

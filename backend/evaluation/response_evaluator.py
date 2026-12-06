@@ -10,7 +10,6 @@ from typing import Any, Callable, Dict, List, Optional
 from backend.agent.agent import build_system_instruction, run_agent
 from backend.config import JUDGE_MODEL_NAME, call_with_retry, get_client, is_gemini_configured
 from backend.memory.memory_store import save_memory
-from backend.retrieval.contextual_retrieval import search_memories_contextually
 
 logger = logging.getLogger("self_learning_agent.response_eval")
 

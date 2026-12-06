@@ -145,6 +145,7 @@ Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy
 - `GET /memories/{user_id}?limit=&offset=` — Paginated user memories.
 - `DELETE /memories/{user_id}/{memory_id}` — Deletes a specific user memory (`404` if missing).
 - `POST /ingest` — Ingests local document (`400`/`403`/`404` on invalid/disallowed/missing paths).
+- `GET /documents` & `DELETE /documents/{filename}` — Lists or removes ingested RAG documents and chunks.
 - `POST /feedback` — Records rating (`positive`, `negative`, `neutral`) and optional `comment` (`409` on duplicate `interaction_id`).
 - `GET /feedback?limit=50&offset=0` — Paginated feedback list + aggregate stats.
 - `POST /learning/optimize` — Runs clustering, proposal generation, and before-vs-after validation.
@@ -160,19 +161,23 @@ Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy
 ## Environment Variables
 
 See [`.env.example`](.env.example) for all supported variables:
-`GEMINI_API_KEY`, `MODEL_NAME`, `EMBEDDING_MODEL_NAME`, `JUDGE_MODEL_NAME`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_DELAY`, `DB_PATH`, `API_AUTH_TOKEN`, `MAX_INPUT_CHARS`, `MAX_INGEST_BYTES`, `INGEST_ALLOWED_DIR`, `HOST`, `PORT`.
+`GEMINI_API_KEY`, `MODEL_NAME`, `EMBEDDING_MODEL_NAME`, `JUDGE_MODEL_NAME`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_DELAY`, `DB_PATH`, `API_AUTH_TOKEN`, `ALLOWED_ORIGINS`, `MAX_INPUT_CHARS`, `MAX_INGEST_BYTES`, `INGEST_ALLOWED_DIR`, `MAX_MEMORIES_PER_USER`, `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`, `HOST`, `PORT`, `ENVIRONMENT`, `LOG_LEVEL`.
 
 ---
 
 ## Installation & Startup
 
 ```bash
-# Backend
+# Backend (Development)
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 uvicorn backend.main:app --reload
+
+# Backend (Production Container)
+docker build -t self-learning-agent-backend .
+docker run -p 8000:8000 -v $(pwd)/data:/app/data --env-file .env self-learning-agent-backend
 
 # Frontend
 cd frontend
@@ -196,7 +201,7 @@ python scripts/demo_self_learning.py --live   # live Gemini API + LLM-as-a-Judge
 cd frontend && npm run lint && npm run build
 ```
 
-**Verified Test Suite**: `43 passed` covering unit, integration, API, mocked Gemini, retry/rate-limit, memory isolation/deletion, session persistence endpoints, live retrieval & 60-scenario held-out evaluation endpoints, RAG security, IR metrics, legacy JSON $\rightarrow$ SQLite migration, before-vs-after response evaluation, restart persistence, concurrency, and failure recovery.
+**Verified Test Suite**: `54 passed` covering unit, integration, API, mocked Gemini, retry/rate-limit, sliding-window endpoint rate limiting, constant-time API auth & security headers, composite `(user_id, session_id)` isolation, bounded memory eviction, memory deletion, session persistence endpoints, RAG document management (`.txt`, `.md`, `.docx`, zip-bomb guard, `.pdf` graceful fallback without `pypdf`/`PyPDF2`), semantic conflict resolution, feedback idempotency, prompt-injection poisoning guard, long conversation history bounding, live `uvicorn` `SIGTERM` graceful shutdown & restart persistence, live retrieval & 60-scenario held-out evaluation endpoints, IR metrics, legacy JSON $\rightarrow$ SQLite migration, concurrency, and backup/recovery.
 
 **Measured Offline Performance & Learning Impact** (isolated local `uvicorn` + deterministic offline rubric):
 - `GET /health`: `0.92 ms` | `GET /memories/demo_user`: `1.01 ms` | `GET /sessions/demo_user`: `1.06 ms` | `GET /feedback`: `1.37 ms` | `GET /learning/history`: `4.08 ms`
@@ -210,3 +215,4 @@ cd frontend && npm run lint && npm run build
 - **Inference-Time Adaptation Only**: No model weight fine-tuning is performed.
 - **SQLite Single-Writer Ceiling**: WAL mode handles moderate concurrent load well, while distributed multi-instance deployments should swap `DatabaseManager` to PostgreSQL.
 - **Offline Evaluation Scope**: Deterministic rubric validation verifies prompt behavior offline; live LLM-as-a-Judge quality scoring requires a configured `GEMINI_API_KEY`.
+- **Optional PDF Parser**: `.txt`, `.md`, and `.docx` ingestion work out of the box; `.pdf` ingestion requires installing optional `pypdf` or `PyPDF2`.

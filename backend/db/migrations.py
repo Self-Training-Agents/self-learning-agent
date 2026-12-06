@@ -250,7 +250,7 @@ def migrate_json_to_sqlite(
                     continue
                 source = str(chunk.get("source", "unknown"))
                 doc_id = str(chunk.get("document_id") or hashlib.sha256(source.encode()).hexdigest()[:16])
-                if doc_id not in docs_seen:
+                if source not in docs_seen:
                     ext = os.path.splitext(source)[1].lower() or ".txt"
                     conn.execute(
                         """

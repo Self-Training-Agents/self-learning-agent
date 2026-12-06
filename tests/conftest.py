@@ -22,10 +22,11 @@ def isolated_storage(tmp_path, monkeypatch):
     import backend.config as backend_config
     from backend.db.database import db_manager
     from backend.config import reset_client_cache
-    from backend.main import sessions
+    from backend.main import rate_limiter, sessions
 
     monkeypatch.setattr(backend_config, "GEMINI_API_KEY", "")
     db_manager._initialized_paths.clear()
     db_manager.ensure_initialized(str(db_file))
     reset_client_cache()
+    rate_limiter.reset()
     sessions.clear()

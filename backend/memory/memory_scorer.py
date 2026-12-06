@@ -8,7 +8,9 @@ def recency_score(memory: dict) -> float:
         return 0.0
 
     try:
-        last_time = datetime.fromisoformat(timestamp)
+        last_time = datetime.fromisoformat(str(timestamp))
+        if last_time.tzinfo is None:
+            last_time = last_time.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
 
         age_days = max(
@@ -22,22 +24,21 @@ def recency_score(memory: dict) -> float:
         return 0.0
 
 
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
 def score_memory(
     memory: dict,
     query: str,
     contextual_score: float = 0.0
 ) -> float:
 
-    importance = float(
-        memory.get("importance", 0.0)
-    )
-
-    confidence = float(
-        memory.get(
-            "confidence",
-            importance
-        )
-    )
+    importance = _safe_float(memory.get("importance", 0.0), 0.0)
+    confidence = _safe_float(memory.get("confidence", importance), importance)
 
     recency = recency_score(memory)
 
