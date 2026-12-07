@@ -906,28 +906,26 @@ describe("Memory component", () => {
       });
       await within(docSection).findByText("architecture.md");
 
-      // Cancel via Cancel button
-      await user.click(
-        within(docSection).getByRole("button", {
-          name: "Delete document architecture.md",
-        })
-      );
+      // Cancel via Cancel button -> restores focus to Delete button
+      const deleteTriggerBtn = within(docSection).getByRole("button", {
+        name: "Delete document architecture.md",
+      });
+      await user.click(deleteTriggerBtn);
       const dialog = await screen.findByRole("dialog");
       expect(dialog).toHaveAttribute("aria-modal", "true");
       expect(dialog).toHaveTextContent("architecture.md");
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
 
       await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(deleteTriggerBtn).toHaveFocus();
 
-      // Cancel via Escape key
-      await user.click(
-        within(docSection).getByRole("button", {
-          name: "Delete document architecture.md",
-        })
-      );
+      // Cancel via Escape key -> restores focus to Delete button
+      await user.click(deleteTriggerBtn);
       await screen.findByRole("dialog");
       await user.keyboard("{Escape}");
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(deleteTriggerBtn).toHaveFocus();
 
       expect(deleteCalls).toEqual([]);
       expect(
@@ -1094,6 +1092,193 @@ describe("Memory component", () => {
       expect(
         within(docSection).getByText("architecture.md")
       ).toBeInTheDocument();
+    });
+
+    it("moves focus cleanly to the surviving documents heading after confirmed deletion instead of falling back to document.body", async () => {
+      const user = userEvent.setup();
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options = {}) => {
+        const target = String(url);
+        if (target.endsWith("/memories/demo_user")) {
+          return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+        }
+        if (target.endsWith("/documents")) {
+          return jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] });
+        }
+        if (
+          target.endsWith("/documents/architecture.md") &&
+          options.method === "DELETE"
+        ) {
+          return jsonResponse({ success: true, filename: "architecture.md" });
+        }
+        throw new Error(`Unexpected fetch: ${options.method} ${target}`);
+      });
+
+      render(<Memory userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+      await within(docSection).findByText("architecture.md");
+
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document architecture.md",
+        })
+      );
+      const dialog = await screen.findByRole("dialog");
+      await user.click(
+        within(dialog).getByRole("button", { name: "Delete Document" })
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      });
+
+      const heading = within(docSection).getByRole("heading", {
+        name: "Indexed Knowledge Documents",
+      });
+      expect(heading).toHaveFocus();
+      expect(document.activeElement).not.toBe(document.body);
+    });
+
+    it("keeps existing documents visible without skeleton flicker while refreshing after manual Refresh, POST /ingest, and DELETE", async () => {
+      const user = userEvent.setup();
+      let documentListAttempt = 0;
+      let resolveManualRefresh;
+      let resolvePostIngestRefresh;
+      let resolvePostDeleteRefresh;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation((url, options = {}) => {
+        const target = String(url);
+        if (target.endsWith("/memories/demo_user")) {
+          return Promise.resolve(
+            jsonResponse({ user_id: "demo_user", count: 0, memories: [] })
+          );
+        }
+        if (target.endsWith("/documents")) {
+          documentListAttempt += 1;
+          if (documentListAttempt === 1) {
+            return Promise.resolve(
+              jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] })
+            );
+          }
+          if (documentListAttempt === 2) {
+            return new Promise((resolve) => {
+              resolveManualRefresh = resolve;
+            });
+          }
+          if (documentListAttempt === 3) {
+            return new Promise((resolve) => {
+              resolvePostIngestRefresh = resolve;
+            });
+          }
+          return new Promise((resolve) => {
+            resolvePostDeleteRefresh = resolve;
+          });
+        }
+        if (target.endsWith("/ingest") && options.method === "POST") {
+          return Promise.resolve(
+            jsonResponse({
+              success: true,
+              message: "Document ingested successfully.",
+            })
+          );
+        }
+        if (
+          target.endsWith("/documents/architecture.md") &&
+          options.method === "DELETE"
+        ) {
+          return Promise.resolve(
+            jsonResponse({ success: true, filename: "architecture.md" })
+          );
+        }
+        throw new Error(`Unexpected fetch: ${options.method} ${target}`);
+      });
+
+      render(<Memory userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+      await within(docSection).findByText("architecture.md");
+
+      // 1. Manual Refresh keeps existing document visible and shows subtle Refreshing... indicator
+      const refreshBtn = within(docSection).getByRole("button", {
+        name: "Refresh indexed documents",
+      });
+      await user.click(refreshBtn);
+
+      expect(within(docSection).getByText("architecture.md")).toBeInTheDocument();
+      expect(
+        within(docSection).queryByText("Loading indexed documents...")
+      ).not.toBeInTheDocument();
+      expect(within(docSection).getByText("Refreshing...")).toBeInTheDocument();
+      expect(refreshBtn).toBeDisabled();
+
+      resolveManualRefresh(
+        jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] })
+      );
+      await waitFor(() => {
+        expect(
+          within(docSection).queryByText("Refreshing...")
+        ).not.toBeInTheDocument();
+      });
+
+      // 2. Post-ingest refresh keeps existing document visible without skeleton flicker
+      await user.type(
+        screen.getByLabelText("Server-Side Document Path"),
+        "documents/team notes v1.pdf"
+      );
+      await user.click(screen.getByRole("button", { name: "Ingest Document" }));
+
+      expect(await within(docSection).findByText("Refreshing...")).toBeInTheDocument();
+      expect(within(docSection).getByText("architecture.md")).toBeInTheDocument();
+      expect(
+        within(docSection).queryByText("Loading indexed documents...")
+      ).not.toBeInTheDocument();
+
+      resolvePostIngestRefresh(
+        jsonResponse({ count: 2, documents: SAMPLE_DOCUMENTS })
+      );
+      expect(
+        await within(docSection).findByText("team notes v1.pdf")
+      ).toBeInTheDocument();
+      expect(
+        within(docSection).queryByText("Refreshing...")
+      ).not.toBeInTheDocument();
+
+      // 3. Post-delete refresh keeps remaining document visible without skeleton flicker
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document architecture.md",
+        })
+      );
+      await user.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: "Delete Document",
+        })
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      });
+      expect(within(docSection).getByText("team notes v1.pdf")).toBeInTheDocument();
+      expect(
+        within(docSection).queryByText("architecture.md")
+      ).not.toBeInTheDocument();
+      expect(
+        within(docSection).queryByText("Loading indexed documents...")
+      ).not.toBeInTheDocument();
+      expect(within(docSection).getByText("Refreshing...")).toBeInTheDocument();
+
+      resolvePostDeleteRefresh(
+        jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[1]] })
+      );
+      await waitFor(() => {
+        expect(
+          within(docSection).queryByText("Refreshing...")
+        ).not.toBeInTheDocument();
+      });
+      expect(within(docSection).getByText("1 document")).toBeInTheDocument();
     });
   });
 });

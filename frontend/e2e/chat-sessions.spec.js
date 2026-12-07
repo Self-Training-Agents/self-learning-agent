@@ -130,6 +130,12 @@ test.describe("Step 4I — Chat Session Browser and Session Management", () => {
           message_count: 2,
           updated_at: "2026-12-05T11:00:00Z",
         },
+        {
+          session_id: "sess_future_meta",
+          user_id: "demo_user",
+          message_count: 2,
+          updated_at: "2026-12-04T11:00:00Z",
+        },
       ],
     };
     const messagesBySession = {
@@ -140,6 +146,19 @@ test.describe("Step 4I — Chat Session Browser and Session Management", () => {
       "demo_user:sess_beta": [
         { role: "user", content: "Beta hello" },
         { role: "assistant", content: "Beta hydrated reply" },
+      ],
+      "demo_user:sess_future_meta": [
+        { role: "user", content: "Question with saved history metadata" },
+        {
+          role: "assistant",
+          content: "Restored reply with saved RAG metadata.",
+          memories_used: ["Saved memory preference."],
+          rag_chunks_used: [
+            "[frontend_rag_verification_test.txt] Saved RAG chunk excerpt.",
+          ],
+          applied_guidance: [],
+          memory_extracted: null,
+        },
       ],
     };
 
@@ -159,6 +178,12 @@ test.describe("Step 4I — Chat Session Browser and Session Management", () => {
         "Restored from session history — retrieval metadata is not saved across reloads."
       )
     ).toBeVisible();
+    const alphaUserCard = page.locator("div.bg-slate-800", {
+      hasText: "Alpha hello",
+    });
+    await expect(alphaUserCard).not.toContainText(
+      "Restored from session history — retrieval metadata is not saved across reloads."
+    );
     await expect(
       page.getByRole("button", { name: /Details|Hide details/i })
     ).toHaveCount(0);
@@ -199,6 +224,25 @@ test.describe("Step 4I — Chat Session Browser and Session Management", () => {
     await expect(
       page.getByRole("button", { name: /Details|Hide details/i })
     ).toHaveCount(0);
+
+    // Switch to sess_future_meta -> future-compatible saved metadata renders pills cleanly without unavailable notice
+    await page
+      .getByRole("button", { name: "Select session sess_future_meta" })
+      .click();
+    await expect(
+      page.getByText("Restored reply with saved RAG metadata.")
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        "Restored from session history — retrieval metadata is not saved across reloads."
+      )
+    ).toHaveCount(0);
+    await expect(page.getByText("1 memory retrieved")).toBeVisible();
+    await expect(page.getByText("1 RAG chunk retrieved")).toBeVisible();
+    await page.getByRole("button", { name: "Details" }).click();
+    await expect(
+      page.getByText(/\[frontend_rag_verification_test\.txt\]/i)
+    ).toBeVisible();
 
     // Delete sess_alpha (inactive) via confirmation modal
     await page

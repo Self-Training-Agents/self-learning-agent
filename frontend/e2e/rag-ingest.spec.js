@@ -272,4 +272,186 @@ test.describe("Step 4J — Knowledge Document Ingestion & Management (RAG) UI", 
 
     sandbox.assertNoErrors({ allowConsoleErrors: true });
   });
+
+  test("verifies synthetic document deletion, Escape/focus restoration, duplicate-DELETE prevention, and failed refresh handling", async ({
+    page,
+  }) => {
+    const initialDocs = [
+      {
+        document_id: "doc-del-1",
+        filename: "frontend_delete_verification_test.txt",
+        source_path: "scratch/frontend_delete_verification_test.txt",
+        doc_type: "text/plain",
+        chunk_count: 3,
+        created_at: "2026-12-07T18:00:00Z",
+      },
+      {
+        document_id: "doc-del-2",
+        filename: "architecture.md",
+        source_path: "documents/architecture.md",
+        doc_type: "md",
+        chunk_count: 4,
+        created_at: "2026-12-05T10:00:00Z",
+      },
+    ];
+
+    let documents = [...initialDocs];
+    let nextGetError = null;
+    let deleteArchitectureAttempt = 0;
+    let releaseFirstDelete;
+    const deleteCalls = [];
+
+    const sandbox = await setupIngestSandbox(page, {
+      onDocuments: async ({ route, method, pathname }) => {
+        if (pathname === "/documents" && method === "GET") {
+          if (nextGetError) {
+            const detail = nextGetError;
+            nextGetError = null;
+            await fulfillJson(route, { detail }, 500);
+            return true;
+          }
+          await fulfillJson(route, {
+            count: documents.length,
+            documents,
+          });
+          return true;
+        }
+
+        if (pathname.startsWith("/documents/") && method === "DELETE") {
+          const name = decodeURIComponent(pathname.slice("/documents/".length));
+          deleteCalls.push(pathname);
+
+          if (name === "frontend_delete_verification_test.txt") {
+            await new Promise((resolve) => {
+              releaseFirstDelete = resolve;
+            });
+            documents = documents.filter((d) => d.filename !== name);
+            await fulfillJson(route, { success: true, filename: name });
+            return true;
+          }
+
+          if (name === "architecture.md") {
+            deleteArchitectureAttempt += 1;
+            if (deleteArchitectureAttempt === 1) {
+              await fulfillJson(
+                route,
+                { detail: "Disk read-only error" },
+                500
+              );
+              return true;
+            }
+            documents = documents.filter((d) => d.filename !== name);
+            await fulfillJson(route, { success: true, filename: name });
+            return true;
+          }
+        }
+        return false;
+      },
+    });
+
+    await page.goto("/memory");
+    const docSection = page.getByRole("region", {
+      name: "Indexed Knowledge Documents",
+    });
+
+    await expect(docSection.getByText("2 documents")).toBeVisible();
+    await expect(
+      docSection.getByText("frontend_delete_verification_test.txt", {
+        exact: true,
+      })
+    ).toBeVisible();
+    await expect(docSection.getByText("text/plain")).toBeVisible();
+    await expect(docSection.getByText("3 chunks")).toBeVisible();
+
+    // 1. Failed manual Refresh shows explicit error rather than silently succeeding, then Retry recovers
+    nextGetError = "Refresh failed: vector store unavailable";
+    await docSection
+      .getByRole("button", { name: "Refresh indexed documents" })
+      .click();
+    await expect(docSection.getByRole("alert")).toContainText(
+      "Refresh failed: vector store unavailable"
+    );
+    await docSection
+      .getByRole("button", { name: "Retry loading indexed documents" })
+      .click();
+    await expect(
+      docSection.getByText("frontend_delete_verification_test.txt", {
+        exact: true,
+      })
+    ).toBeVisible();
+
+    // 2. Cancel button and Escape close modal without issuing DELETE and restore focus
+    const deleteTargetBtn = docSection.getByRole("button", {
+      name: "Delete document frontend_delete_verification_test.txt",
+    });
+    await deleteTargetBtn.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("frontend_delete_verification_test.txt");
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(deleteTargetBtn).toBeFocused();
+
+    await deleteTargetBtn.click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(deleteTargetBtn).toBeFocused();
+    expect(deleteCalls).toEqual([]);
+
+    // 3. Confirm delete -> disabled Deleting... state blocks duplicate clicks -> refreshed list + heading focus
+    await deleteTargetBtn.click();
+    const confirmBtn = dialog.getByRole("button", {
+      name: /Delete Document|Deleting\.\.\./,
+    });
+    await confirmBtn.click();
+    await expect(confirmBtn).toBeDisabled();
+    await expect(confirmBtn).toHaveText("Deleting...");
+    await confirmBtn.click({ force: true });
+
+    expect(deleteCalls).toEqual([
+      "/documents/frontend_delete_verification_test.txt",
+    ]);
+
+    releaseFirstDelete();
+    await expect(dialog).toBeHidden();
+    await expect(
+      docSection.getByText(
+        'Removed "frontend_delete_verification_test.txt" from indexed documents.'
+      )
+    ).toBeVisible();
+    await expect(
+      docSection.getByText("frontend_delete_verification_test.txt", {
+        exact: true,
+      })
+    ).toBeHidden();
+    await expect(docSection.getByText("1 document")).toBeVisible();
+
+    // Focus moves cleanly to surviving heading rather than falling back to document.body
+    await expect(
+      docSection.getByRole("heading", { name: "Indexed Knowledge Documents" })
+    ).toBeFocused();
+
+    // 4. Failed DELETE renders meaningful error; post-delete GET failure surfaces error cleanly
+    const deleteArchBtn = docSection.getByRole("button", {
+      name: "Delete document architecture.md",
+    });
+    await deleteArchBtn.click();
+    await dialog.getByRole("button", { name: "Delete Document" }).click();
+    await expect(docSection.getByRole("alert")).toContainText(
+      "Disk read-only error"
+    );
+    await expect(
+      docSection.getByText("architecture.md", { exact: true })
+    ).toBeVisible();
+
+    nextGetError = "Post-delete reload failed";
+    await deleteArchBtn.click();
+    await dialog.getByRole("button", { name: "Delete Document" }).click();
+    await expect(docSection.getByRole("alert")).toContainText(
+      "Post-delete reload failed"
+    );
+
+    sandbox.assertNoErrors({ allowConsoleErrors: true });
+  });
 });

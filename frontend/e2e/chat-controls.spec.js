@@ -96,10 +96,12 @@ async function setupChatSandbox(page, chatHandler) {
   });
 
   return {
-    assertNoErrors() {
+    assertNoErrors({ allowConsoleErrors = false } = {}) {
       expect(unmockedMutations).toEqual([]);
       expect(pageErrors).toEqual([]);
-      expect(consoleErrors).toEqual([]);
+      if (!allowConsoleErrors) {
+        expect(consoleErrors).toEqual([]);
+      }
     },
   };
 }
@@ -248,5 +250,172 @@ test.describe("Step 4G — Chat retrieval toggles, cancellation, and latency", (
     ).toHaveCount(0);
 
     sandbox.assertNoErrors();
+  });
+
+  test("renders synthetic RAG retrieval metadata and Details toggle when enabled, omits indicators on disabled/empty retrieval, and recovers from backend errors", async ({
+    page,
+  }) => {
+    const recordedPayloads = [];
+
+    const sandbox = await setupChatSandbox(page, async ({ route, request }) => {
+      const body = request.postDataJSON();
+      recordedPayloads.push(body);
+
+      if (recordedPayloads.length === 1) {
+        // Scenario A: RAG enabled with synthetic chunks referencing test source
+        await fulfillJson(route, {
+          interaction_id: "e2e-rag-on-1",
+          response:
+            "Project ORBIT-Q7 uses verification phrase SILVER COMET 4821, coordinated by Mira Sen.",
+          memories_used: [],
+          rag_chunks_used: [
+            "[frontend_rag_verification_test.txt] Project ORBIT-Q7 uses the fictional verification phrase SILVER COMET 4821.",
+            "[frontend_rag_verification_test.txt] Its fictional test coordinator is Mira Sen. Validation stages: ingestion, indexing, retrieval.",
+          ],
+          applied_guidance: [],
+          memory_extracted: null,
+          latency_ms: 215,
+        });
+        return;
+      }
+
+      if (recordedPayloads.length === 2) {
+        // Scenario B: RAG disabled -> zero RAG retrieval
+        await fulfillJson(route, {
+          interaction_id: "e2e-rag-off-2",
+          response: "Answered without searching indexed documents.",
+          memories_used: [],
+          rag_chunks_used: [],
+          applied_guidance: [],
+          memory_extracted: { should_remember: false },
+          latency_ms: 140,
+        });
+        return;
+      }
+
+      if (recordedPayloads.length === 3) {
+        // Scenario C: RAG enabled, backend returns empty retrieval
+        await fulfillJson(route, {
+          interaction_id: "e2e-rag-empty-3",
+          response: "No matching knowledge chunks were found.",
+          memories_used: [],
+          rag_chunks_used: [],
+          applied_guidance: [],
+          memory_extracted: null,
+          latency_ms: 120,
+        });
+        return;
+      }
+
+      if (recordedPayloads.length === 4) {
+        // Scenario D (1): Backend error response
+        await fulfillJson(
+          route,
+          {
+            detail:
+              "RAG retrieval failed: embedding model text-embedding-004 returned 404.",
+          },
+          503
+        );
+        return;
+      }
+
+      // Scenario D (2): Chat remains usable after error
+      await fulfillJson(route, {
+        interaction_id: "e2e-rag-recovered-5",
+        response: "Recovered reply after transient backend error.",
+        memories_used: [],
+        rag_chunks_used: [],
+        applied_guidance: [],
+        memory_extracted: null,
+        latency_ms: 110,
+      });
+    });
+
+    await page.goto("/chat");
+    const ragToggle = page.getByRole("button", {
+      name: /Knowledge Docs \(RAG\)/i,
+    });
+    const input = page.getByLabel("Chat message input");
+    const sendBtn = page.getByRole("button", { name: "Send message" });
+
+    // Scenario A: RAG enabled -> realistic RAG retrieval metadata + Details expand/collapse
+    await expect(ragToggle).toHaveAttribute("aria-pressed", "true");
+    await input.fill("What verification phrase does Project ORBIT-Q7 use?");
+    await sendBtn.click();
+
+    await expect(
+      page.getByText(/SILVER COMET 4821, coordinated by Mira Sen/i)
+    ).toBeVisible();
+    await expect(page.getByText("2 RAG chunks retrieved")).toBeVisible();
+    expect(recordedPayloads[0]).toMatchObject({
+      use_rag: true,
+      message: "What verification phrase does Project ORBIT-Q7 use?",
+    });
+
+    const detailsBtn = page.getByRole("button", { name: "Details" });
+    await expect(detailsBtn).toHaveAttribute("aria-expanded", "false");
+    await detailsBtn.click();
+    await expect(
+      page.getByRole("button", { name: "Hide details" })
+    ).toHaveAttribute("aria-expanded", "true");
+    await expect(page.getByText("RAG Document Context (2)")).toBeVisible();
+    await expect(
+      page.getByText(/\[frontend_rag_verification_test\.txt\]/i).first()
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: "Hide details" }).click();
+    await expect(
+      page.getByRole("button", { name: "Details" })
+    ).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByText("RAG Document Context (2)")).toBeHidden();
+
+    // Scenario B: RAG disabled -> use_rag: false & zero misleading RAG indicators
+    await ragToggle.click();
+    await expect(ragToggle).toHaveAttribute("aria-pressed", "false");
+    await input.fill("Give a general answer without RAG.");
+    await sendBtn.click();
+
+    await expect(
+      page.getByText("Answered without searching indexed documents.")
+    ).toBeVisible();
+    expect(recordedPayloads[1]).toMatchObject({ use_rag: false });
+    await expect(
+      page.getByText(/0 (RAG|memory|memories|learned)/i)
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: /Details|Hide details/i })
+    ).toHaveCount(1);
+
+    // Scenario C: RAG enabled, empty retrieval -> no fake source cards or empty Details
+    await ragToggle.click();
+    await expect(ragToggle).toHaveAttribute("aria-pressed", "true");
+    await input.fill("Ask about unknown topic with empty retrieval.");
+    await sendBtn.click();
+
+    await expect(
+      page.getByText("No matching knowledge chunks were found.")
+    ).toBeVisible();
+    expect(recordedPayloads[2]).toMatchObject({ use_rag: true });
+    await expect(
+      page.getByRole("button", { name: /Details|Hide details/i })
+    ).toHaveCount(1);
+
+    // Scenario D: Backend error shows useful state and Chat recovers on next message
+    await input.fill("Trigger backend 503 error.");
+    await sendBtn.click();
+    await expect(page.getByText(/Request Failed:/i)).toBeVisible();
+    await expect(
+      page.getByText(/text-embedding-004 returned 404/i)
+    ).toBeVisible();
+
+    await input.fill("Send follow-up after backend error.");
+    await sendBtn.click();
+    await expect(
+      page.getByText("Recovered reply after transient backend error.")
+    ).toBeVisible();
+    await expect(page.getByText(/Request Failed:/i)).toHaveCount(0);
+
+    sandbox.assertNoErrors({ allowConsoleErrors: true });
   });
 });

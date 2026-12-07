@@ -71,6 +71,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   const [documents, setDocuments] = useState([]);
   const [documentsTotalCount, setDocumentsTotalCount] = useState(null);
   const [documentsLoading, setDocumentsLoading] = useState(true);
+  const [documentsRefreshing, setDocumentsRefreshing] = useState(false);
   const [documentsError, setDocumentsError] = useState(null);
   const [documentsRefreshCount, setDocumentsRefreshCount] = useState(0);
   const [documentToDelete, setDocumentToDelete] = useState(null);
@@ -83,6 +84,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   const deletingDocumentRef = useRef(false);
   const deleteDialogRef = useRef(null);
   const cancelDocumentDeleteRef = useRef(null);
+  const documentsHeadingRef = useRef(null);
   const previouslyFocusedElementRef = useRef(null);
   const isMountedRef = useRef(true);
 
@@ -222,6 +224,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
       } finally {
         if (!ignore) {
           setDocumentsLoading(false);
+          setDocumentsRefreshing(false);
         }
       }
     }
@@ -238,18 +241,19 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   useEffect(() => {
     if (isDeleteModalOpen) {
       previouslyFocusedElementRef.current = document.activeElement;
-      const timer = setTimeout(() => {
-        cancelDocumentDeleteRef.current?.focus();
-      }, 0);
-      return () => clearTimeout(timer);
+      cancelDocumentDeleteRef.current?.focus();
     } else if (previouslyFocusedElementRef.current) {
       const prevEl = previouslyFocusedElementRef.current;
       previouslyFocusedElementRef.current = null;
-      setTimeout(() => {
-        if (prevEl && typeof prevEl.focus === "function" && !prevEl.disabled) {
-          prevEl.focus();
-        }
-      }, 0);
+      if (
+        prevEl.isConnected &&
+        typeof prevEl.focus === "function" &&
+        !prevEl.disabled
+      ) {
+        prevEl.focus();
+      } else {
+        documentsHeadingRef.current?.focus();
+      }
     }
   }, [isDeleteModalOpen]);
 
@@ -408,7 +412,12 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
         submittedPath: targetPath,
       });
       setIngestPath("");
-      setDocumentsLoading(true);
+      if (documentsError) {
+        setDocumentsError(null);
+        setDocumentsLoading(true);
+      } else {
+        setDocumentsRefreshing(true);
+      }
       setDocumentsRefreshCount((c) => c + 1);
     } catch (err) {
       if (isMountedRef.current) {
@@ -435,13 +444,23 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   };
 
   const handleRefreshDocuments = () => {
-    if (documentsLoading || deletingDocumentRef.current || deletingFilename !== null) {
+    if (
+      documentsLoading ||
+      documentsRefreshing ||
+      deletingDocumentRef.current ||
+      deletingFilename !== null
+    ) {
       return;
     }
+    const hadError = Boolean(documentsError);
     setDocumentsError(null);
     setDocumentDeleteError(null);
     setDocumentDeleteSuccess(null);
-    setDocumentsLoading(true);
+    if (hadError) {
+      setDocumentsLoading(true);
+    } else {
+      setDocumentsRefreshing(true);
+    }
     setDocumentsRefreshCount((c) => c + 1);
   };
 
@@ -501,7 +520,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
       setDocumentsTotalCount((prevCount) =>
         typeof prevCount === "number" ? Math.max(0, prevCount - 1) : null
       );
-      setDocumentsLoading(true);
+      setDocumentsRefreshing(true);
       setDocumentsRefreshCount((c) => c + 1);
     } catch (err) {
       if (!isMountedRef.current) return;
@@ -1184,7 +1203,11 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            <h2 className="text-lg sm:text-xl font-semibold text-white">
+            <h2
+              ref={documentsHeadingRef}
+              tabIndex={-1}
+              className="text-lg sm:text-xl font-semibold text-white focus:outline-none"
+            >
               Indexed Knowledge Documents
             </h2>
             <span className="text-xs px-2.5 py-0.5 rounded-full font-medium bg-slate-800 text-slate-300 border border-slate-700">
@@ -1192,18 +1215,29 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
                 ? "Loading..."
                 : `${totalDocuments} ${totalDocuments === 1 ? "document" : "documents"}`}
             </span>
+            {documentsRefreshing && !documentsLoading && (
+              <span className="text-xs text-teal-300 font-medium">
+                Refreshing...
+              </span>
+            )}
           </div>
 
           <button
             type="button"
             onClick={handleRefreshDocuments}
-            disabled={documentsLoading || deletingFilename !== null}
+            disabled={
+              documentsLoading ||
+              documentsRefreshing ||
+              deletingFilename !== null
+            }
             aria-label="Refresh indexed documents"
             title="Refresh indexed documents"
             className="bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
           >
             <svg
-              className={`w-3.5 h-3.5 ${documentsLoading ? "animate-spin" : ""}`}
+              className={`w-3.5 h-3.5 ${
+                documentsLoading || documentsRefreshing ? "animate-spin" : ""
+              }`}
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
