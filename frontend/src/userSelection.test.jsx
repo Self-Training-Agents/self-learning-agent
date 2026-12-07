@@ -130,6 +130,9 @@ describe("Shared user selection & stale response protection", () => {
             results: [],
           });
         }
+        if (target.endsWith("/documents")) {
+          return jsonResponse({ count: 0, documents: [] });
+        }
         if (target.includes("/sessions/")) {
           return jsonResponse({ user_id: "alice", session_id: "s1", count: 0, messages: [] });
         }

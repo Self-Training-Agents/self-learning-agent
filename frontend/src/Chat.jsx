@@ -377,6 +377,16 @@ function normalizeAssistantMeta(data) {
   return { memoriesUsed, ragChunksUsed, appliedGuidance, memoryExtracted };
 }
 
+function hasRetrievalMetadataFields(msg) {
+  if (!msg || typeof msg !== "object") return false;
+  return (
+    Array.isArray(msg.memories_used) ||
+    Array.isArray(msg.rag_chunks_used) ||
+    Array.isArray(msg.applied_guidance) ||
+    (msg.memory_extracted !== undefined && msg.memory_extracted !== null)
+  );
+}
+
 /**
  * Compact, secondary status strip showing retrieved memories, applied guidelines, RAG chunks, and learned memory.
  */
@@ -385,6 +395,7 @@ function RetrievalMetadata({
   ragChunksUsed = [],
   appliedGuidance = [],
   memoryExtracted = null,
+  metadataUnavailable = false,
   isExpanded = false,
   onToggle,
   panelId,
@@ -400,6 +411,13 @@ function RetrievalMetadata({
     safeGuidance.length === 0 &&
     !hasLearnedMemory
   ) {
+    if (metadataUnavailable) {
+      return (
+        <div className="mt-3 pt-2.5 border-t border-slate-700/40 text-[11px] sm:text-xs text-slate-500">
+          Restored from session history — retrieval metadata is not saved across reloads.
+        </div>
+      );
+    }
     return null;
   }
 
@@ -728,16 +746,26 @@ function Chat({
         if (!ignore && Array.isArray(data.messages) && data.messages.length > 0) {
           setMessages((prev) =>
             prev.length === 0
-              ? data.messages.map((m) => ({
-                  role: m.role,
-                  content: m.content,
-                  createdAt: m.timestamp || m.created_at || undefined,
-                  feedbackSubmitted: false,
-                  memoriesUsed: [],
-                  ragChunksUsed: [],
-                  appliedGuidance: [],
-                  memoryExtracted: null,
-                }))
+              ? data.messages.map((m) => {
+                  const isAssistant = m.role === "assistant";
+                  const hasMeta = isAssistant && hasRetrievalMetadataFields(m);
+                  const normalizedMeta = hasMeta
+                    ? normalizeAssistantMeta(m)
+                    : {
+                        memoriesUsed: [],
+                        ragChunksUsed: [],
+                        appliedGuidance: [],
+                        memoryExtracted: null,
+                      };
+                  return {
+                    role: m.role,
+                    content: m.content,
+                    createdAt: m.timestamp || m.created_at || undefined,
+                    feedbackSubmitted: false,
+                    ...normalizedMeta,
+                    metadataUnavailable: isAssistant ? !hasMeta : false,
+                  };
+                })
               : prev
           );
         }
@@ -1215,6 +1243,7 @@ function Chat({
           ragChunksUsed: assistantMeta.ragChunksUsed,
           appliedGuidance: assistantMeta.appliedGuidance,
           memoryExtracted: assistantMeta.memoryExtracted,
+          metadataUnavailable: false,
         },
       ]);
       setSessionsTrigger((n) => n + 1);
@@ -1682,6 +1711,7 @@ function Chat({
                           ragChunksUsed={msg.ragChunksUsed}
                           appliedGuidance={msg.appliedGuidance}
                           memoryExtracted={msg.memoryExtracted}
+                          metadataUnavailable={Boolean(msg.metadataUnavailable)}
                           isExpanded={Boolean(expandedMetaIndices[index])}
                           onToggle={() => toggleMetaDetails(index)}
                           panelId={`retrieval-meta-${index}`}

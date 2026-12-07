@@ -42,6 +42,25 @@ const SAMPLE_MEMORIES = [
   },
 ];
 
+const SAMPLE_DOCUMENTS = [
+  {
+    document_id: "doc-1",
+    filename: "architecture.md",
+    source_path: "documents/architecture.md",
+    doc_type: "md",
+    chunk_count: 5,
+    created_at: "2026-12-04T09:30:00Z",
+  },
+  {
+    document_id: "doc-2",
+    filename: "team notes v1.pdf",
+    source_path: "documents/team notes v1.pdf",
+    doc_type: "pdf",
+    chunk_count: 1,
+    created_at: "2026-12-03T15:15:00Z",
+  },
+];
+
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -50,26 +69,31 @@ function jsonResponse(body, status = 200) {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.resetModules();
   vi.restoreAllMocks();
 });
 
 describe("Memory component", () => {
   it("shows a loading indicator while the initial request is pending and renders loaded memories", async () => {
-    let resolveFetch;
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveFetch = resolve;
-        })
-    );
+    let resolveMemories;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+      if (String(url).endsWith("/documents")) {
+        return Promise.resolve(jsonResponse({ count: 0, documents: [] }));
+      }
+      return new Promise((resolve) => {
+        resolveMemories = resolve;
+      });
+    });
 
     render(<Memory userId="demo_user" />);
 
     expect(screen.getAllByText("...")).toHaveLength(3);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy.mock.calls[0][0]).toMatch(/\/memories\/demo_user$/);
+    expect(
+      fetchSpy.mock.calls.some(([u]) => String(u).endsWith("/memories/demo_user"))
+    ).toBe(true);
 
-    resolveFetch(
+    resolveMemories(
       jsonResponse({ user_id: "demo_user", count: 3, memories: SAMPLE_MEMORIES })
     );
 
@@ -84,17 +108,25 @@ describe("Memory component", () => {
 
   it("displays a readable error on API failure and retries successfully", async () => {
     const user = userEvent.setup();
-    vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        jsonResponse({ detail: "Database temporarily locked" }, 503)
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({
+    let memoryAttempt = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/documents")) {
+        return jsonResponse({ count: 0, documents: [] });
+      }
+      if (target.endsWith("/memories/demo_user")) {
+        memoryAttempt += 1;
+        if (memoryAttempt === 1) {
+          return jsonResponse({ detail: "Database temporarily locked" }, 503);
+        }
+        return jsonResponse({
           user_id: "demo_user",
           count: 1,
           memories: [SAMPLE_MEMORIES[0]],
-        })
-      );
+        });
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    });
 
     render(<Memory userId="demo_user" />);
 
@@ -114,9 +146,16 @@ describe("Memory component", () => {
 
   it("filters memories by search query and category", async () => {
     const user = userEvent.setup();
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      jsonResponse({ user_id: "demo_user", count: 3, memories: SAMPLE_MEMORIES })
-    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/documents")) {
+        return jsonResponse({ count: 0, documents: [] });
+      }
+      return jsonResponse({
+        user_id: "demo_user",
+        count: 3,
+        memories: SAMPLE_MEMORIES,
+      });
+    });
 
     render(<Memory userId="demo_user" />);
 
@@ -164,7 +203,11 @@ describe("Memory component", () => {
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (url) => {
-        if (String(url).endsWith("/memories/alice")) {
+        const target = String(url);
+        if (target.endsWith("/documents")) {
+          return jsonResponse({ count: 0, documents: [] });
+        }
+        if (target.endsWith("/memories/alice")) {
           return jsonResponse({
             user_id: "alice",
             count: 1,
@@ -208,7 +251,7 @@ describe("Memory component", () => {
     expect(
       screen.queryByText("User prefers Java for competitive programming.")
     ).not.toBeInTheDocument();
-    expect(fetchSpy).toHaveBeenLastCalledWith(
+    expect(fetchSpy).toHaveBeenCalledWith(
       expect.stringMatching(/\/memories\/alice$/),
       expect.objectContaining({ headers: expect.any(Object) })
     );
@@ -218,12 +261,23 @@ describe("Memory component", () => {
     const user = userEvent.setup();
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        jsonResponse({ user_id: "demo_user", count: 2, memories: SAMPLE_MEMORIES.slice(0, 2) })
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({ success: true, user_id: "demo_user", deleted_id: 1 })
-      );
+      .mockImplementation(async (url, options = {}) => {
+        const target = String(url);
+        if (target.endsWith("/documents")) {
+          return jsonResponse({ count: 0, documents: [] });
+        }
+        if (target.endsWith("/memories/demo_user/1") && options.method === "DELETE") {
+          return jsonResponse({ success: true, user_id: "demo_user", deleted_id: 1 });
+        }
+        if (target.endsWith("/memories/demo_user")) {
+          return jsonResponse({
+            user_id: "demo_user",
+            count: 2,
+            memories: SAMPLE_MEMORIES.slice(0, 2),
+          });
+        }
+        throw new Error(`Unexpected fetch: ${options.method} ${target}`);
+      });
 
     render(<Memory userId="demo_user" />);
 
@@ -247,8 +301,7 @@ describe("Memory component", () => {
       screen.getByText("User is learning Rust for systems engineering.")
     ).toBeInTheDocument();
     expect(screen.getByText("Showing 1 of 1")).toBeInTheDocument();
-    expect(fetchSpy).toHaveBeenNthCalledWith(
-      2,
+    expect(fetchSpy).toHaveBeenCalledWith(
       expect.stringMatching(/\/memories\/demo_user\/1$/),
       expect.objectContaining({ method: "DELETE" })
     );
@@ -256,12 +309,13 @@ describe("Memory component", () => {
 
   it("displays a readable error when deletion fails with a FastAPI validation-error array", async () => {
     const user = userEvent.setup();
-    vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        jsonResponse({ user_id: "demo_user", count: 1, memories: [SAMPLE_MEMORIES[0]] })
-      )
-      .mockResolvedValueOnce(
-        jsonResponse(
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options = {}) => {
+      const target = String(url);
+      if (target.endsWith("/documents")) {
+        return jsonResponse({ count: 0, documents: [] });
+      }
+      if (target.endsWith("/memories/demo_user/1") && options.method === "DELETE") {
+        return jsonResponse(
           {
             detail: [
               {
@@ -272,8 +326,17 @@ describe("Memory component", () => {
             ],
           },
           422
-        )
-      );
+        );
+      }
+      if (target.endsWith("/memories/demo_user")) {
+        return jsonResponse({
+          user_id: "demo_user",
+          count: 1,
+          memories: [SAMPLE_MEMORIES[0]],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${options.method} ${target}`);
+    });
 
     render(<Memory userId="demo_user" />);
 
@@ -289,9 +352,12 @@ describe("Memory component", () => {
   });
 
   it("displays the empty state when a user has no stored memories", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      jsonResponse({ user_id: "new_user", count: 0, memories: [] })
-    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/documents")) {
+        return jsonResponse({ count: 0, documents: [] });
+      }
+      return jsonResponse({ user_id: "new_user", count: 0, memories: [] });
+    });
 
     render(<Memory userId="new_user" />);
 
@@ -315,9 +381,16 @@ describe("Memory component", () => {
       last_used_at: null,
     }));
 
-    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      jsonResponse({ user_id: "demo_user", count: 25, memories: manyMemories })
-    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/documents")) {
+        return jsonResponse({ count: 0, documents: [] });
+      }
+      return jsonResponse({
+        user_id: "demo_user",
+        count: 25,
+        memories: manyMemories,
+      });
+    });
 
     render(<Memory userId="demo_user" />);
 
@@ -377,13 +450,16 @@ describe("Memory component", () => {
       updated_at: "2026-12-01T10:00:00Z",
     }));
 
-    vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        jsonResponse({ user_id: "demo_user", count: 21, memories: memories21 })
-      )
-      .mockResolvedValueOnce(
-        jsonResponse({ success: true, user_id: "demo_user", deleted_id: 21 })
-      );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options = {}) => {
+      const target = String(url);
+      if (target.endsWith("/documents")) {
+        return jsonResponse({ count: 0, documents: [] });
+      }
+      if (target.endsWith("/memories/demo_user/21") && options.method === "DELETE") {
+        return jsonResponse({ success: true, user_id: "demo_user", deleted_id: 21 });
+      }
+      return jsonResponse({ user_id: "demo_user", count: 21, memories: memories21 });
+    });
 
     render(<Memory userId="demo_user" />);
 
@@ -404,10 +480,13 @@ describe("Memory component", () => {
   });
 
   describe("Knowledge Document Ingestion (RAG)", () => {
-    it("renders server-side path form honestly without fake file upload or fake document listing controls", async () => {
-      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-        jsonResponse({ user_id: "demo_user", count: 0, memories: [] })
-      );
+    it("renders server-side path form without browser file upload and pairs with indexed document management", async () => {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        if (String(url).endsWith("/documents")) {
+          return jsonResponse({ count: 0, documents: [] });
+        }
+        return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+      });
 
       render(<Memory userId="demo_user" />);
       await screen.findByText(/Knowledge Document Ingestion \(RAG\)/i);
@@ -420,7 +499,10 @@ describe("Memory component", () => {
         document.querySelector('input[type="file"]')
       ).toBeNull();
       expect(
-        screen.getByText(/Browser file uploads and indexed document listing/i)
+        screen.getByText(/Direct browser file uploads are not enabled/i)
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("heading", { name: "Indexed Knowledge Documents" })
       ).toBeInTheDocument();
     });
 
@@ -428,9 +510,12 @@ describe("Memory component", () => {
       const user = userEvent.setup();
       const fetchSpy = vi
         .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(
-          jsonResponse({ user_id: "demo_user", count: 0, memories: [] })
-        );
+        .mockImplementation(async (url) => {
+          if (String(url).endsWith("/documents")) {
+            return jsonResponse({ count: 0, documents: [] });
+          }
+          return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+        });
 
       render(<Memory userId="demo_user" />);
       const pathInput = await screen.findByLabelText("Server-Side Document Path");
@@ -451,20 +536,35 @@ describe("Memory component", () => {
         /Parent directory traversal \('\.\.'\) is not allowed\./i
       );
 
-      // Only the initial GET /memories call occurred
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const ingestCalls = fetchSpy.mock.calls.filter(([u]) =>
+        String(u).endsWith("/ingest")
+      );
+      expect(ingestCalls).toHaveLength(0);
     });
 
-    it("submits exact { file_path } payload, prevents duplicate submits while loading, handles success and clear", async () => {
+    it("submits exact { file_path } payload, refreshes indexed documents on success, prevents duplicate submits, and clears cleanly", async () => {
       const user = userEvent.setup();
       let resolveIngest;
       let ingestCalls = 0;
+      let documentListCalls = 0;
 
       const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((url, options = {}) => {
         const target = String(url);
         if (target.endsWith("/memories/demo_user")) {
           return Promise.resolve(
             jsonResponse({ user_id: "demo_user", count: 0, memories: [] })
+          );
+        }
+        if (target.endsWith("/documents")) {
+          documentListCalls += 1;
+          if (documentListCalls === 1) {
+            return Promise.resolve(jsonResponse({ count: 0, documents: [] }));
+          }
+          return Promise.resolve(
+            jsonResponse({
+              count: 1,
+              documents: [SAMPLE_DOCUMENTS[0]],
+            })
           );
         }
         if (target.endsWith("/ingest") && options.method === "POST") {
@@ -507,6 +607,8 @@ describe("Memory component", () => {
       expect(statusBox).toHaveTextContent("Document ingested successfully.");
       expect(statusBox).toHaveTextContent("documents/architecture.md");
       expect(pathInput).toHaveValue("");
+      expect(await screen.findByText("architecture.md")).toBeInTheDocument();
+      expect(documentListCalls).toBe(2);
 
       // Clear button resets status message cleanly
       await user.click(
@@ -525,6 +627,9 @@ describe("Memory component", () => {
           return Promise.resolve(
             jsonResponse({ user_id: "demo_user", count: 0, memories: [] })
           );
+        }
+        if (target.endsWith("/documents")) {
+          return Promise.resolve(jsonResponse({ count: 0, documents: [] }));
         }
         if (target.endsWith("/ingest") && options.method === "POST") {
           attempt += 1;
@@ -577,6 +682,418 @@ describe("Memory component", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent(
         "File not found: docs/missing.pdf"
       );
+    });
+  });
+
+  describe("Indexed Knowledge Documents (RAG)", () => {
+    it("shows loading state while GET /documents is pending and renders document metadata and total count on success", async () => {
+      let resolveDocs;
+      vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+        if (String(url).endsWith("/memories/demo_user")) {
+          return Promise.resolve(
+            jsonResponse({ user_id: "demo_user", count: 0, memories: [] })
+          );
+        }
+        if (String(url).endsWith("/documents")) {
+          return new Promise((resolve) => {
+            resolveDocs = resolve;
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+
+      render(<Memory userId="demo_user" />);
+
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+      expect(
+        within(docSection).getByText("Loading indexed documents...")
+      ).toBeInTheDocument();
+      expect(within(docSection).getByText("Loading...")).toBeInTheDocument();
+      expect(
+        within(docSection).getByRole("button", {
+          name: "Refresh indexed documents",
+        })
+      ).toBeDisabled();
+
+      resolveDocs(
+        jsonResponse({
+          count: 3,
+          documents: [
+            ...SAMPLE_DOCUMENTS,
+            {
+              document_id: "doc-3",
+              filename: "minimal.txt",
+            },
+          ],
+        })
+      );
+
+      expect(
+        await within(docSection).findByText("architecture.md")
+      ).toBeInTheDocument();
+      expect(within(docSection).getByText("3 documents")).toBeInTheDocument();
+      expect(within(docSection).getByText("md")).toBeInTheDocument();
+      expect(within(docSection).getByText("5 chunks")).toBeInTheDocument();
+      expect(within(docSection).getByText("team notes v1.pdf")).toBeInTheDocument();
+      expect(within(docSection).getByText("pdf")).toBeInTheDocument();
+      expect(within(docSection).getByText("1 chunk")).toBeInTheDocument();
+      expect(within(docSection).getByText("minimal.txt")).toBeInTheDocument();
+      expect(within(docSection).getAllByText(/Indexed:/i)).toHaveLength(2);
+    });
+
+    it("renders the empty state and 0 documents when no documents are indexed", async () => {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        if (String(url).endsWith("/documents")) {
+          return jsonResponse({ count: 0, documents: [] });
+        }
+        return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+      });
+
+      render(<Memory userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+
+      expect(
+        await within(docSection).findByText("No indexed documents yet")
+      ).toBeInTheDocument();
+      expect(within(docSection).getByText("0 documents")).toBeInTheDocument();
+    });
+
+    it("renders readable API failure on GET /documents and refreshes successfully on Retry and Refresh", async () => {
+      const user = userEvent.setup();
+      let docAttempt = 0;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+        if (String(url).endsWith("/memories/demo_user")) {
+          return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+        }
+        if (String(url).endsWith("/documents")) {
+          docAttempt += 1;
+          if (docAttempt === 1) {
+            return jsonResponse({ detail: "Vector index unavailable" }, 500);
+          }
+          if (docAttempt === 2) {
+            return jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] });
+          }
+          return jsonResponse({ count: 2, documents: SAMPLE_DOCUMENTS });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+
+      render(<Memory userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+
+      const alert = await within(docSection).findByRole("alert");
+      expect(alert).toHaveTextContent("Vector index unavailable");
+
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Retry loading indexed documents",
+        })
+      );
+
+      expect(
+        await within(docSection).findByText("architecture.md")
+      ).toBeInTheDocument();
+      expect(within(docSection).getByText("1 document")).toBeInTheDocument();
+
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Refresh indexed documents",
+        })
+      );
+
+      expect(
+        await within(docSection).findByText("team notes v1.pdf")
+      ).toBeInTheDocument();
+      expect(within(docSection).getByText("2 documents")).toBeInTheDocument();
+    });
+
+    it("handles HTTP 401 unauthorized responses on GET /documents and DELETE /documents/{filename}", async () => {
+      const user = userEvent.setup();
+      let docAttempt = 0;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options = {}) => {
+        const target = String(url);
+        if (target.endsWith("/memories/demo_user")) {
+          return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+        }
+        if (target.endsWith("/documents")) {
+          docAttempt += 1;
+          if (docAttempt === 1) {
+            return jsonResponse(
+              { detail: "Invalid or missing authentication credentials." },
+              401
+            );
+          }
+          return jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] });
+        }
+        if (target.includes("/documents/architecture.md") && options.method === "DELETE") {
+          return jsonResponse(
+            { detail: "Invalid or missing authentication credentials." },
+            401
+          );
+        }
+        throw new Error(`Unexpected fetch: ${options.method} ${target}`);
+      });
+
+      render(<Memory userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+
+      const loadAlert = await within(docSection).findByRole("alert");
+      expect(loadAlert).toHaveTextContent("Unauthorized (401):");
+      expect(loadAlert).toHaveTextContent(
+        "Invalid or missing authentication credentials."
+      );
+
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Retry loading indexed documents",
+        })
+      );
+      await within(docSection).findByText("architecture.md");
+
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document architecture.md",
+        })
+      );
+      const dialog = await screen.findByRole("dialog");
+      await user.click(
+        within(dialog).getByRole("button", { name: "Delete Document" })
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      });
+
+      const deleteAlert = await within(docSection).findByRole("alert");
+      expect(deleteAlert).toHaveTextContent("Unauthorized (401):");
+      expect(deleteAlert).toHaveTextContent(
+        "Invalid or missing authentication credentials."
+      );
+      expect(
+        within(docSection).getByText("architecture.md")
+      ).toBeInTheDocument();
+    });
+
+    it("cancels confirmation dialog via Cancel button and Escape key without issuing DELETE", async () => {
+      const user = userEvent.setup();
+      const deleteCalls = [];
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options = {}) => {
+        const target = String(url);
+        if (options.method === "DELETE") {
+          deleteCalls.push(target);
+          return jsonResponse({ success: true });
+        }
+        if (target.endsWith("/documents")) {
+          return jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] });
+        }
+        return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+      });
+
+      render(<Memory userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+      await within(docSection).findByText("architecture.md");
+
+      // Cancel via Cancel button
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document architecture.md",
+        })
+      );
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveAttribute("aria-modal", "true");
+      expect(dialog).toHaveTextContent("architecture.md");
+
+      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      // Cancel via Escape key
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document architecture.md",
+        })
+      );
+      await screen.findByRole("dialog");
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      expect(deleteCalls).toEqual([]);
+      expect(
+        within(docSection).getByText("architecture.md")
+      ).toBeInTheDocument();
+    });
+
+    it("deletes document after confirmation, prevents duplicate DELETE requests, attaches auth headers, and refreshes the document list", async () => {
+      vi.stubEnv("VITE_API_AUTH_TOKEN", "doc-secret-token");
+      vi.resetModules();
+      const { default: MemoryWithAuth } = await import("./Memory");
+
+      const user = userEvent.setup();
+      let resolveDelete;
+      let deleteCount = 0;
+      let documentListCount = 0;
+      let capturedDeleteCall = null;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation((url, options = {}) => {
+        const target = String(url);
+        if (target.endsWith("/memories/demo_user")) {
+          return Promise.resolve(
+            jsonResponse({ user_id: "demo_user", count: 0, memories: [] })
+          );
+        }
+        if (target.endsWith("/documents")) {
+          documentListCount += 1;
+          if (documentListCount === 1) {
+            return Promise.resolve(
+              jsonResponse({ count: 2, documents: SAMPLE_DOCUMENTS })
+            );
+          }
+          return Promise.resolve(
+            jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] })
+          );
+        }
+        if (
+          target.endsWith("/documents/team%20notes%20v1.pdf") &&
+          options.method === "DELETE"
+        ) {
+          deleteCount += 1;
+          capturedDeleteCall = { target, headers: options.headers };
+          return new Promise((resolve) => {
+            resolveDelete = resolve;
+          });
+        }
+        throw new Error(`Unexpected fetch: ${options.method} ${target}`);
+      });
+
+      render(<MemoryWithAuth userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+      await within(docSection).findByText("team notes v1.pdf");
+
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document team notes v1.pdf",
+        })
+      );
+
+      const dialog = await screen.findByRole("dialog");
+      const confirmBtn = within(dialog).getByRole("button", {
+        name: "Delete Document",
+      });
+
+      await user.click(confirmBtn);
+      await user.click(confirmBtn);
+
+      expect(deleteCount).toBe(1);
+      expect(confirmBtn).toBeDisabled();
+      expect(confirmBtn).toHaveTextContent("Deleting...");
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled();
+      expect(capturedDeleteCall.headers).toEqual({
+        Authorization: "Bearer doc-secret-token",
+      });
+
+      resolveDelete(
+        jsonResponse({ success: true, filename: "team notes v1.pdf" })
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      });
+
+      expect(
+        await within(docSection).findByRole("status")
+      ).toHaveTextContent('Removed "team notes v1.pdf" from indexed documents.');
+      await waitFor(() => {
+        expect(documentListCount).toBe(2);
+      });
+      expect(
+        within(docSection).queryByText("team notes v1.pdf")
+      ).not.toBeInTheDocument();
+      expect(
+        within(docSection).getByText("architecture.md")
+      ).toBeInTheDocument();
+      expect(within(docSection).getByText("1 document")).toBeInTheDocument();
+    });
+
+    it("handles HTTP 404 and server failure during deletion without removing the document locally", async () => {
+      const user = userEvent.setup();
+      let deleteAttempt = 0;
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options = {}) => {
+        const target = String(url);
+        if (target.endsWith("/memories/demo_user")) {
+          return jsonResponse({ user_id: "demo_user", count: 0, memories: [] });
+        }
+        if (target.endsWith("/documents")) {
+          return jsonResponse({ count: 1, documents: [SAMPLE_DOCUMENTS[0]] });
+        }
+        if (target.endsWith("/documents/architecture.md") && options.method === "DELETE") {
+          deleteAttempt += 1;
+          if (deleteAttempt === 1) {
+            return jsonResponse({ detail: "Document not found." }, 404);
+          }
+          return jsonResponse({ detail: "SQLite constraint error" }, 500);
+        }
+        throw new Error(`Unexpected fetch: ${options.method} ${target}`);
+      });
+
+      render(<Memory userId="demo_user" />);
+      const docSection = screen.getByRole("region", {
+        name: "Indexed Knowledge Documents",
+      });
+      await within(docSection).findByText("architecture.md");
+
+      // 404 failure
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document architecture.md",
+        })
+      );
+      let dialog = await screen.findByRole("dialog");
+      await user.click(
+        within(dialog).getByRole("button", { name: "Delete Document" })
+      );
+
+      let alert = await within(docSection).findByRole("alert");
+      expect(alert).toHaveTextContent("Document not found (404): Document not found.");
+      expect(
+        within(docSection).getByText("architecture.md")
+      ).toBeInTheDocument();
+
+      // Dismiss and retry -> 500 error
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Dismiss document delete error",
+        })
+      );
+      await user.click(
+        within(docSection).getByRole("button", {
+          name: "Delete document architecture.md",
+        })
+      );
+      dialog = await screen.findByRole("dialog");
+      await user.click(
+        within(dialog).getByRole("button", { name: "Delete Document" })
+      );
+
+      alert = await within(docSection).findByRole("alert");
+      expect(alert).toHaveTextContent("SQLite constraint error");
+      expect(
+        within(docSection).getByText("architecture.md")
+      ).toBeInTheDocument();
     });
   });
 });

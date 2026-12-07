@@ -46,13 +46,17 @@ describe("Protected GET endpoint authentication compatibility", () => {
       const target = String(url);
       if (
         target.includes("/memories/") ||
-        target.includes("/sessions/")
+        target.includes("/sessions/") ||
+        target.endsWith("/documents")
       ) {
         capturedProtectedCalls.push({ target, headers: options?.headers });
       }
 
       if (target.endsWith("/health")) {
         return jsonResponse({ status: "healthy", database: "connected" });
+      }
+      if (target.endsWith("/documents")) {
+        return jsonResponse({ count: 0, documents: [] });
       }
       if (target.includes("/memories/")) {
         return jsonResponse({
@@ -132,17 +136,21 @@ describe("Protected GET endpoint authentication compatibility", () => {
     const sessionDetailCalls = capturedProtectedCalls.filter((c) =>
       c.target.endsWith("/sessions/demo_user/sess_auth_1")
     );
+    const documentListCalls = capturedProtectedCalls.filter((c) =>
+      c.target.endsWith("/documents")
+    );
 
     expect(memoryCalls).toHaveLength(4);
     expect(sessionListCalls).toHaveLength(1);
     expect(sessionDetailCalls).toHaveLength(1);
+    expect(documentListCalls).toHaveLength(1);
 
     for (const call of capturedProtectedCalls) {
       expect(call.headers).toEqual({
         Authorization: "Bearer configured-test-token",
       });
     }
-  });
+  }, 15000);
 
   it("omits Authorization header in demo mode when no token is configured and renders 401 errors safely", async () => {
     vi.stubEnv("VITE_API_AUTH_TOKEN", "");

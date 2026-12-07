@@ -8,7 +8,7 @@ function fulfillJson(route, body, status = 200) {
   });
 }
 
-async function setupIngestSandbox(page, onIngest) {
+async function setupIngestSandbox(page, handlers = {}) {
   const unmockedMutations = [];
   const pageErrors = [];
   const consoleErrors = [];
@@ -28,9 +28,22 @@ async function setupIngestSandbox(page, onIngest) {
     const url = new URL(request.url());
     const pathname = url.pathname;
 
-    if (pathname === "/ingest" && method === "POST" && onIngest) {
-      await onIngest({ route, request });
+    if (pathname === "/ingest" && method === "POST" && handlers.onIngest) {
+      await handlers.onIngest({ route, request });
       return;
+    }
+
+    if (
+      (pathname === "/documents" || pathname.startsWith("/documents/")) &&
+      handlers.onDocuments
+    ) {
+      const handled = await handlers.onDocuments({
+        route,
+        request,
+        method,
+        pathname,
+      });
+      if (handled) return;
     }
 
     if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
@@ -53,6 +66,9 @@ async function setupIngestSandbox(page, onIngest) {
         memories: [],
       });
     }
+    if (pathname === "/documents") {
+      return fulfillJson(route, { count: 0, documents: [] });
+    }
 
     return fulfillJson(route, {});
   });
@@ -68,7 +84,7 @@ async function setupIngestSandbox(page, onIngest) {
   };
 }
 
-test.describe("Step 4J — Knowledge Document Ingestion (RAG) UI", () => {
+test.describe("Step 4J — Knowledge Document Ingestion & Management (RAG) UI", () => {
   test("validates path client-side, submits mocked POST /ingest with loading lock, and handles errors and success", async ({
     page,
   }) => {
@@ -76,24 +92,26 @@ test.describe("Step 4J — Knowledge Document Ingestion (RAG) UI", () => {
     let attempt = 0;
     let releaseSecondAttempt;
 
-    const sandbox = await setupIngestSandbox(page, async ({ route, request }) => {
-      attempt += 1;
-      ingestPayloads.push(request.postDataJSON());
-      if (attempt === 1) {
-        await fulfillJson(
-          route,
-          { detail: "File not found: docs/missing.md" },
-          404
-        );
-        return;
-      }
-      await new Promise((resolve) => {
-        releaseSecondAttempt = resolve;
-      });
-      await fulfillJson(route, {
-        success: true,
-        message: "Document ingested successfully.",
-      });
+    const sandbox = await setupIngestSandbox(page, {
+      onIngest: async ({ route, request }) => {
+        attempt += 1;
+        ingestPayloads.push(request.postDataJSON());
+        if (attempt === 1) {
+          await fulfillJson(
+            route,
+            { detail: "File not found: docs/missing.md" },
+            404
+          );
+          return;
+        }
+        await new Promise((resolve) => {
+          releaseSecondAttempt = resolve;
+        });
+        await fulfillJson(route, {
+          success: true,
+          message: "Document ingested successfully.",
+        });
+      },
     });
 
     await page.goto("/memory");
@@ -136,6 +154,121 @@ test.describe("Step 4J — Knowledge Document Ingestion (RAG) UI", () => {
       { file_path: "docs/missing.md" },
       { file_path: "documents/guide.pdf" },
     ]);
+
+    sandbox.assertNoErrors({ allowConsoleErrors: true });
+  });
+
+  test("lists indexed documents, supports refresh and cancel confirmation, handles 404, and refreshes after mocked deletion", async ({
+    page,
+  }) => {
+    let documents = [
+      {
+        document_id: "doc-e2e-1",
+        filename: "architecture.md",
+        source_path: "documents/architecture.md",
+        doc_type: "md",
+        chunk_count: 4,
+        created_at: "2026-12-05T10:00:00Z",
+      },
+      {
+        document_id: "doc-e2e-2",
+        filename: "guide.pdf",
+        source_path: "documents/guide.pdf",
+        doc_type: "pdf",
+        chunk_count: 2,
+        created_at: "2026-12-04T08:00:00Z",
+      },
+    ];
+    let deleteAttempt = 0;
+    let documentGets = 0;
+
+    const sandbox = await setupIngestSandbox(page, {
+      onDocuments: async ({ route, method, pathname }) => {
+        if (pathname === "/documents" && method === "GET") {
+          documentGets += 1;
+          await fulfillJson(route, {
+            count: documents.length,
+            documents,
+          });
+          return true;
+        }
+        if (pathname.startsWith("/documents/") && method === "DELETE") {
+          deleteAttempt += 1;
+          const name = decodeURIComponent(pathname.slice("/documents/".length));
+          if (deleteAttempt === 1) {
+            await fulfillJson(route, { detail: "Document not found." }, 404);
+            return true;
+          }
+          documents = documents.filter((d) => d.filename !== name);
+          await fulfillJson(route, { success: true, filename: name });
+          return true;
+        }
+        return false;
+      },
+    });
+
+    await page.goto("/memory");
+    const docSection = page.getByRole("region", {
+      name: "Indexed Knowledge Documents",
+    });
+    await expect(docSection.getByText("2 documents")).toBeVisible();
+    await expect(docSection.getByText("architecture.md")).toBeVisible();
+    await expect(docSection.getByText("4 chunks")).toBeVisible();
+    await expect(docSection.getByText("guide.pdf")).toBeVisible();
+
+    // Cancel confirmation keeps both documents intact
+    await docSection
+      .getByRole("button", { name: "Delete document guide.pdf" })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("guide.pdf");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(docSection.getByText("guide.pdf")).toBeVisible();
+
+    // Failed 404 deletion keeps document intact and renders alert
+    await docSection
+      .getByRole("button", { name: "Delete document guide.pdf" })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Delete Document" })
+      .click();
+    await expect(docSection.getByRole("alert")).toContainText(
+      "Document not found (404): Document not found."
+    );
+    await expect(docSection.getByText("guide.pdf")).toBeVisible();
+
+    // Confirmed deletion succeeds and refreshes list from GET /documents
+    const getsBeforeDelete = documentGets;
+    await docSection
+      .getByRole("button", { name: "Delete document guide.pdf" })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Delete Document" })
+      .click();
+
+    await expect(
+      docSection.getByText('Removed "guide.pdf" from indexed documents.')
+    ).toBeVisible();
+    await expect(
+      docSection.getByText("guide.pdf", { exact: true })
+    ).toBeHidden();
+    await expect(docSection.getByText("1 document")).toBeVisible();
+    await expect(
+      docSection.getByText("architecture.md", { exact: true })
+    ).toBeVisible();
+    await expect.poll(() => documentGets).toBeGreaterThan(getsBeforeDelete);
+
+    // Manual Refresh works cleanly
+    const getsBeforeManualRefresh = documentGets;
+    await docSection
+      .getByRole("button", { name: "Refresh indexed documents" })
+      .click();
+    await expect
+      .poll(() => documentGets)
+      .toBeGreaterThan(getsBeforeManualRefresh);
 
     sandbox.assertNoErrors({ allowConsoleErrors: true });
   });

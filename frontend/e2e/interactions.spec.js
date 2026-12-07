@@ -228,6 +228,9 @@ async function setupApiSandbox(page, customHandler = null) {
     if (pathname === "/evaluation/retrieval") {
       return fulfillJson(route, DEFAULT_RETRIEVAL);
     }
+    if (pathname === "/documents") {
+      return fulfillJson(route, { count: 0, documents: [] });
+    }
 
     unmockedMutations.push(`UNHANDLED ${method} ${pathname}`);
     return route.abort("failed");

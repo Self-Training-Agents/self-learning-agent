@@ -252,6 +252,10 @@ async function setupApiSandbox(page, customHandler = null) {
       await fulfillJson(route, MOCK_RETRIEVAL);
       return;
     }
+    if (method === "GET" && pathname === "/documents") {
+      await fulfillJson(route, { count: 0, documents: [] });
+      return;
+    }
     if (method === "GET" && pathname.startsWith("/sessions/")) {
       await fulfillJson(route, {
         user_id: "demo_user",

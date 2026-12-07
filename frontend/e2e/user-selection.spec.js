@@ -110,6 +110,10 @@ test.describe("Shared user selection & API error consistency", () => {
         });
         return;
       }
+      if (method === "GET" && pathname === "/documents") {
+        await fulfillJson(route, { count: 0, documents: [] });
+        return;
+      }
       if (method === "GET" && pathname.startsWith("/sessions/")) {
         await fulfillJson(route, { user_id: "any", session_id: "s1", count: 0, messages: [] });
         return;

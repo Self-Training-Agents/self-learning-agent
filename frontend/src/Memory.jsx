@@ -68,9 +68,22 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   const [ingesting, setIngesting] = useState(false);
   const [ingestResult, setIngestResult] = useState(null);
   const [ingestError, setIngestError] = useState(null);
+  const [documents, setDocuments] = useState([]);
+  const [documentsTotalCount, setDocumentsTotalCount] = useState(null);
+  const [documentsLoading, setDocumentsLoading] = useState(true);
+  const [documentsError, setDocumentsError] = useState(null);
+  const [documentsRefreshCount, setDocumentsRefreshCount] = useState(0);
+  const [documentToDelete, setDocumentToDelete] = useState(null);
+  const [deletingFilename, setDeletingFilename] = useState(null);
+  const [documentDeleteError, setDocumentDeleteError] = useState(null);
+  const [documentDeleteSuccess, setDocumentDeleteSuccess] = useState(null);
 
   const activeUserRef = useRef(userId);
   const ingestingRef = useRef(false);
+  const deletingDocumentRef = useRef(false);
+  const deleteDialogRef = useRef(null);
+  const cancelDocumentDeleteRef = useRef(null);
+  const previouslyFocusedElementRef = useRef(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -161,6 +174,131 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     };
   }, [userId, refreshCount]);
 
+  useEffect(() => {
+    let ignore = false;
+
+    async function loadDocuments() {
+      try {
+        const response = await fetch(API_ENDPOINTS.documents(), {
+          headers: buildApiHeaders(),
+        });
+
+        if (!response.ok) {
+          const errorDetail = await parseApiError(
+            response,
+            `Backend returned status ${response.status} (${response.statusText})`
+          );
+          const err = new Error(errorDetail);
+          err.status = response.status;
+          throw err;
+        }
+
+        const data = await response.json();
+        if (!ignore) {
+          const list = Array.isArray(data?.documents) ? data.documents : [];
+          setDocuments(list);
+          setDocumentsTotalCount(
+            typeof data?.count === "number" && Number.isFinite(data.count)
+              ? data.count
+              : null
+          );
+          setDocumentsError(null);
+        }
+      } catch (err) {
+        if (!ignore) {
+          console.error("Documents fetch error:", err);
+          let errorMessage =
+            err?.message || "Failed to load indexed documents.";
+          if (errorMessage.toLowerCase().includes("failed to fetch")) {
+            errorMessage =
+              "Cannot connect to the AI backend. Please verify the backend server is running.";
+          } else if (err?.status === 401) {
+            errorMessage = `Unauthorized (401): ${errorMessage}`;
+          }
+          setDocumentsError(errorMessage);
+          setDocuments([]);
+          setDocumentsTotalCount(null);
+        }
+      } finally {
+        if (!ignore) {
+          setDocumentsLoading(false);
+        }
+      }
+    }
+
+    loadDocuments();
+
+    return () => {
+      ignore = true;
+    };
+  }, [documentsRefreshCount]);
+
+  const isDeleteModalOpen = Boolean(documentToDelete);
+
+  useEffect(() => {
+    if (isDeleteModalOpen) {
+      previouslyFocusedElementRef.current = document.activeElement;
+      const timer = setTimeout(() => {
+        cancelDocumentDeleteRef.current?.focus();
+      }, 0);
+      return () => clearTimeout(timer);
+    } else if (previouslyFocusedElementRef.current) {
+      const prevEl = previouslyFocusedElementRef.current;
+      previouslyFocusedElementRef.current = null;
+      setTimeout(() => {
+        if (prevEl && typeof prevEl.focus === "function" && !prevEl.disabled) {
+          prevEl.focus();
+        }
+      }, 0);
+    }
+  }, [isDeleteModalOpen]);
+
+  useEffect(() => {
+    if (!isDeleteModalOpen) return;
+
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        if (!deletingDocumentRef.current && deletingFilename === null) {
+          setDocumentToDelete(null);
+        }
+        return;
+      }
+
+      if (e.key === "Tab" && deleteDialogRef.current) {
+        const focusableElements = Array.from(
+          deleteDialogRef.current.querySelectorAll(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusableElements.length === 0) return;
+
+        const firstElement = focusableElements[0];
+        const lastElement = focusableElements[focusableElements.length - 1];
+
+        if (!focusableElements.includes(document.activeElement)) {
+          e.preventDefault();
+          firstElement.focus();
+          return;
+        }
+
+        if (e.shiftKey) {
+          if (document.activeElement === firstElement) {
+            e.preventDefault();
+            lastElement.focus();
+          }
+        } else if (document.activeElement === lastElement) {
+          e.preventDefault();
+          firstElement.focus();
+        }
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isDeleteModalOpen, deletingFilename]);
+
   const handleUserSubmit = (e) => {
     e.preventDefault();
     const nextUser = inputUserId.trim();
@@ -233,6 +371,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     setIngesting(true);
     setIngestError(null);
     setIngestResult(null);
+    setDocumentDeleteSuccess(null);
 
     try {
       const res = await fetch(API_ENDPOINTS.ingest(), {
@@ -269,6 +408,8 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
         submittedPath: targetPath,
       });
       setIngestPath("");
+      setDocumentsLoading(true);
+      setDocumentsRefreshCount((c) => c + 1);
     } catch (err) {
       if (isMountedRef.current) {
         let msg = err?.message || "Failed to ingest document.";
@@ -291,6 +432,96 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     setIngestPath("");
     setIngestError(null);
     setIngestResult(null);
+  };
+
+  const handleRefreshDocuments = () => {
+    if (documentsLoading || deletingDocumentRef.current || deletingFilename !== null) {
+      return;
+    }
+    setDocumentsError(null);
+    setDocumentDeleteError(null);
+    setDocumentDeleteSuccess(null);
+    setDocumentsLoading(true);
+    setDocumentsRefreshCount((c) => c + 1);
+  };
+
+  const handleRequestDeleteDocument = (doc) => {
+    const targetName =
+      typeof doc?.filename === "string" ? doc.filename.trim() : "";
+    if (!targetName || deletingDocumentRef.current || deletingFilename !== null) {
+      return;
+    }
+    setDocumentDeleteError(null);
+    setDocumentDeleteSuccess(null);
+    setDocumentToDelete({ ...doc, filename: targetName });
+  };
+
+  const handleCancelDeleteDocument = () => {
+    if (deletingDocumentRef.current || deletingFilename !== null) return;
+    setDocumentToDelete(null);
+  };
+
+  const handleConfirmDeleteDocument = async () => {
+    const targetName =
+      typeof documentToDelete?.filename === "string"
+        ? documentToDelete.filename.trim()
+        : "";
+    if (!targetName || deletingDocumentRef.current || deletingFilename !== null) {
+      return;
+    }
+
+    deletingDocumentRef.current = true;
+    setDeletingFilename(targetName);
+    setDocumentDeleteError(null);
+    setDocumentDeleteSuccess(null);
+
+    try {
+      const res = await fetch(API_ENDPOINTS.deleteDocument(targetName), {
+        method: "DELETE",
+        headers: buildApiHeaders(),
+      });
+
+      if (!isMountedRef.current) return;
+
+      if (!res.ok) {
+        const detail = await parseApiError(
+          res,
+          `Failed to delete document (${res.status})`
+        );
+        const err = new Error(detail);
+        err.status = res.status;
+        throw err;
+      }
+
+      setDocumentToDelete(null);
+      setDocumentDeleteSuccess(
+        `Removed "${targetName}" from indexed documents.`
+      );
+      setDocuments((prev) => prev.filter((doc) => doc?.filename !== targetName));
+      setDocumentsTotalCount((prevCount) =>
+        typeof prevCount === "number" ? Math.max(0, prevCount - 1) : null
+      );
+      setDocumentsLoading(true);
+      setDocumentsRefreshCount((c) => c + 1);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setDocumentToDelete(null);
+      let errorMessage = err?.message || `Failed to delete "${targetName}".`;
+      if (errorMessage.toLowerCase().includes("failed to fetch")) {
+        errorMessage =
+          "Cannot connect to the AI backend. Please verify the backend server is running.";
+      } else if (err?.status === 401) {
+        errorMessage = `Unauthorized (401): ${errorMessage}`;
+      } else if (err?.status === 404) {
+        errorMessage = `Document not found (404): ${errorMessage}`;
+      }
+      setDocumentDeleteError(errorMessage);
+    } finally {
+      deletingDocumentRef.current = false;
+      if (isMountedRef.current) {
+        setDeletingFilename(null);
+      }
+    }
   };
 
   const formatDate = (isoString) => {
@@ -334,6 +565,10 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
   const totalMemories =
     apiTotalCount !== null ? Math.max(apiTotalCount, memories.length) : memories.length;
   const hasPartialFetch = apiTotalCount !== null && apiTotalCount > memories.length;
+  const totalDocuments =
+    documentsTotalCount !== null
+      ? Math.max(documentsTotalCount, documents.length)
+      : documents.length;
 
   const distinctCategories = new Set(
     memories.map((m) => m.type?.toLowerCase().trim()).filter(Boolean)
@@ -585,7 +820,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
       </div>
 
       {/* Stored Memories Section */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6">
+      <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 sm:p-6 mb-8">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <h2 className="text-xl font-semibold">Stored Memories</h2>
           <span className="text-xs text-slate-400">
@@ -848,7 +1083,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
       {/* Knowledge Document Ingestion (RAG - Server-Side Path) */}
       <section
         aria-label="Knowledge Document Ingestion"
-        className="bg-slate-900 border border-slate-800 rounded-xl p-4 sm:p-6 space-y-4"
+        className="bg-slate-900 border border-slate-800 rounded-xl p-4 sm:p-6 space-y-4 mb-8"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -869,7 +1104,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
           <p className="text-slate-400">
             Supported formats:{" "}
             <span className="font-mono text-slate-200">.txt, .md, .docx, .pdf</span>{" "}
-            (non-empty, up to 10 MB default; requires Gemini embeddings). Browser file uploads and indexed document listing/deletion endpoints are not exposed by the current backend API.
+            (non-empty, up to 10 MB default; requires Gemini embeddings). Direct browser file uploads are not enabled; manage indexed documents below.
           </p>
         </div>
 
@@ -938,12 +1173,267 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
             <p className="text-emerald-300/80 font-mono break-all">
               Submitted path: {ingestResult.submittedPath}
             </p>
-            <p className="text-[11px] text-slate-400">
-              Note: Indexed document listing and removal are not exposed via backend API.
-            </p>
           </div>
         )}
       </section>
+
+      {/* Indexed Knowledge Documents (RAG) */}
+      <section
+        aria-label="Indexed Knowledge Documents"
+        className="bg-slate-900 border border-slate-800 rounded-xl p-4 sm:p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <h2 className="text-lg sm:text-xl font-semibold text-white">
+              Indexed Knowledge Documents
+            </h2>
+            <span className="text-xs px-2.5 py-0.5 rounded-full font-medium bg-slate-800 text-slate-300 border border-slate-700">
+              {documentsLoading
+                ? "Loading..."
+                : `${totalDocuments} ${totalDocuments === 1 ? "document" : "documents"}`}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRefreshDocuments}
+            disabled={documentsLoading || deletingFilename !== null}
+            aria-label="Refresh indexed documents"
+            title="Refresh indexed documents"
+            className="bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+          >
+            <svg
+              className={`w-3.5 h-3.5 ${documentsLoading ? "animate-spin" : ""}`}
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="2"
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+              />
+            </svg>
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {documentDeleteError && (
+          <div
+            role="alert"
+            className="rounded-lg bg-rose-950/30 border border-rose-800/50 px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs text-rose-200"
+          >
+            <span>{documentDeleteError}</span>
+            <button
+              type="button"
+              onClick={() => setDocumentDeleteError(null)}
+              aria-label="Dismiss document delete error"
+              className="text-rose-400 hover:text-rose-200 text-xs px-2 py-0.5 rounded hover:bg-rose-900/50 transition-colors shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {documentDeleteSuccess && (
+          <div
+            role="status"
+            className="rounded-lg bg-emerald-950/30 border border-emerald-500/30 px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs text-emerald-200"
+          >
+            <span>{documentDeleteSuccess}</span>
+            <button
+              type="button"
+              onClick={() => setDocumentDeleteSuccess(null)}
+              aria-label="Dismiss document status"
+              className="text-emerald-400 hover:text-emerald-200 text-xs px-2 py-0.5 rounded hover:bg-emerald-900/40 transition-colors shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {documentsLoading ? (
+          <div
+            aria-busy="true"
+            aria-label="Loading indexed documents"
+            className="space-y-3"
+          >
+            <p className="text-xs text-slate-400">
+              Loading indexed documents...
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {[1, 2].map((n) => (
+                <div
+                  key={n}
+                  className="rounded-lg bg-slate-800/60 border border-slate-700/50 p-4 animate-pulse space-y-2.5"
+                >
+                  <div className="h-4 w-2/3 bg-slate-700 rounded"></div>
+                  <div className="h-3 w-1/2 bg-slate-700/70 rounded"></div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : documentsError ? (
+          <div
+            role="alert"
+            className="rounded-lg bg-rose-950/20 border border-rose-800/40 p-6 text-center space-y-2"
+          >
+            <p className="text-sm font-medium text-rose-200">
+              {documentsError}
+            </p>
+            <button
+              type="button"
+              onClick={handleRefreshDocuments}
+              aria-label="Retry loading indexed documents"
+              className="mt-2 text-xs font-semibold text-rose-200 hover:text-white px-3.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+            >
+              Retry
+            </button>
+          </div>
+        ) : documents.length === 0 ? (
+          <div className="rounded-lg bg-slate-800/50 border border-dashed border-slate-700 p-6 text-center space-y-1.5">
+            <h3 className="text-sm sm:text-base font-semibold text-slate-300">
+              No indexed documents yet
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto">
+              Ingest a supported server-side document above to index chunks into the RAG vector store.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {documents.map((doc, index) => {
+              const filename =
+                typeof doc?.filename === "string" && doc.filename.trim()
+                  ? doc.filename.trim()
+                  : null;
+              const docType =
+                typeof doc?.doc_type === "string" && doc.doc_type.trim()
+                  ? doc.doc_type.trim().replace(/^\./, "")
+                  : null;
+              const hasChunkCount =
+                typeof doc?.chunk_count === "number" &&
+                Number.isFinite(doc.chunk_count);
+              const createdAt = doc?.created_at || null;
+
+              return (
+                <div
+                  key={doc?.document_id ?? filename ?? index}
+                  className="rounded-xl bg-slate-800/80 border border-slate-700/60 p-4 flex flex-col justify-between gap-3 hover:border-slate-600 transition-colors"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1.5">
+                      <p className="text-sm sm:text-base font-semibold text-slate-100 break-all">
+                        {filename || "Untitled document"}
+                      </p>
+
+                      {(docType || hasChunkCount) && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {docType && (
+                            <span className="text-[11px] px-2 py-0.5 rounded-full font-medium uppercase bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                              {docType}
+                            </span>
+                          )}
+                          {hasChunkCount && (
+                            <span className="text-[11px] px-2 py-0.5 rounded-full font-medium bg-slate-700/60 text-slate-200 border border-slate-600/60">
+                              {doc.chunk_count}{" "}
+                              {doc.chunk_count === 1 ? "chunk" : "chunks"}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {filename && (
+                      <button
+                        type="button"
+                        onClick={() => handleRequestDeleteDocument(doc)}
+                        disabled={deletingFilename !== null}
+                        aria-label={`Delete document ${filename}`}
+                        title={`Delete ${filename}`}
+                        className="text-xs px-2.5 py-1 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 border border-slate-700/60 hover:border-rose-500/30 transition-colors disabled:opacity-50 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                      >
+                        {deletingFilename === filename ? "Deleting..." : "Delete"}
+                      </button>
+                    )}
+                  </div>
+
+                  {createdAt && (
+                    <div className="pt-2 border-t border-slate-700/40 text-[11px] text-slate-400">
+                      Indexed:{" "}
+                      <span className="text-slate-300">
+                        {formatDate(createdAt)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Delete Document Confirmation Modal */}
+      {documentToDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-document-dialog-title"
+          aria-describedby="delete-document-dialog-description"
+        >
+          <div
+            className="fixed inset-0"
+            onClick={handleCancelDeleteDocument}
+            aria-hidden="true"
+          />
+
+          <div
+            ref={deleteDialogRef}
+            className="relative w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-slate-900 border border-slate-700/80 rounded-xl p-5 sm:p-6 shadow-2xl z-10 modal-fade-in"
+          >
+            <h2
+              id="delete-document-dialog-title"
+              className="text-base sm:text-lg font-semibold text-white"
+            >
+              Delete Indexed Document?
+            </h2>
+            <p
+              id="delete-document-dialog-description"
+              className="text-xs sm:text-sm text-slate-400 mt-1.5 leading-relaxed"
+            >
+              This permanently removes{" "}
+              <span className="font-mono text-slate-200 break-all">
+                {documentToDelete.filename}
+              </span>{" "}
+              and its indexed chunks from the RAG vector store.
+            </p>
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 sm:gap-3 mt-5 pt-4 border-t border-slate-800">
+              <button
+                ref={cancelDocumentDeleteRef}
+                type="button"
+                onClick={handleCancelDeleteDocument}
+                disabled={deletingFilename !== null}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700/80 border border-slate-700 disabled:opacity-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteDocument}
+                disabled={deletingFilename !== null}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-rose-600 hover:bg-rose-500 disabled:opacity-50 transition-colors shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+              >
+                {deletingFilename === documentToDelete.filename
+                  ? "Deleting..."
+                  : "Delete Document"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

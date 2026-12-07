@@ -153,6 +153,9 @@ export const API_ENDPOINTS = {
   health: () => apiUrl("/health"),
   chat: () => apiUrl("/chat"),
   ingest: () => apiUrl("/ingest"),
+  documents: () => apiUrl("/documents"),
+  deleteDocument: (filename) =>
+    apiUrl(`/documents/${encodeURIComponent(filename)}`),
   memories: (userId) => apiUrl(`/memories/${encodeURIComponent(userId)}`),
   deleteMemory: (userId, memoryId) =>
     apiUrl(

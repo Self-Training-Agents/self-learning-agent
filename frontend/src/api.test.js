@@ -17,6 +17,8 @@ describe("API_ENDPOINTS", () => {
       "health",
       "chat",
       "ingest",
+      "documents",
+      "deleteDocument",
       "memories",
       "deleteMemory",
       "feedback",
@@ -34,6 +36,10 @@ describe("API_ENDPOINTS", () => {
     expect(API_ENDPOINTS.health()).toBe(`${API_BASE_URL}/health`);
     expect(API_ENDPOINTS.chat()).toBe(`${API_BASE_URL}/chat`);
     expect(API_ENDPOINTS.ingest()).toBe(`${API_BASE_URL}/ingest`);
+    expect(API_ENDPOINTS.documents()).toBe(`${API_BASE_URL}/documents`);
+    expect(API_ENDPOINTS.deleteDocument("team notes v1.md")).toBe(
+      `${API_BASE_URL}/documents/team%20notes%20v1.md`
+    );
     expect(API_ENDPOINTS.memories("user@1")).toBe(
       `${API_BASE_URL}/memories/user%401`
     );

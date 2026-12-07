@@ -59,6 +59,10 @@ test.describe("Memory & Feedback pagination browser workflows", () => {
         await fulfillJson(route, { statistics: {}, active_guidance: [], proposals: [] });
         return;
       }
+      if (method === "GET" && pathname === "/documents") {
+        await fulfillJson(route, { count: 0, documents: [] });
+        return;
+      }
 
       if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
         unmockedMutations.push(`${method} ${pathname}`);

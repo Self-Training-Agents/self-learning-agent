@@ -609,6 +609,157 @@ describe("Chat component", () => {
         screen.getAllByRole("button", { name: /Hide details|Details/i })
       ).toHaveLength(1);
     });
+
+    it("shows the historical metadata notice only on restored assistant messages without metadata, while keeping live empty turns silent and honoring restored metadata", async () => {
+      const user = userEvent.setup();
+      localStorage.setItem(
+        "agent_active_session_id_demo_user",
+        "sess_history_plain"
+      );
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options = {}) => {
+        const target = String(url);
+        const method = options.method || "GET";
+
+        if (target.endsWith("/sessions/demo_user") && method === "GET") {
+          return jsonResponse({
+            user_id: "demo_user",
+            count: 2,
+            sessions: [
+              {
+                session_id: "sess_history_plain",
+                user_id: "demo_user",
+                message_count: 2,
+                updated_at: "2026-12-06T12:00:00Z",
+              },
+              {
+                session_id: "sess_history_with_meta",
+                user_id: "demo_user",
+                message_count: 2,
+                updated_at: "2026-12-05T12:00:00Z",
+              },
+            ],
+          });
+        }
+        if (target.endsWith("/sessions/demo_user/sess_history_plain")) {
+          return jsonResponse({
+            user_id: "demo_user",
+            session_id: "sess_history_plain",
+            count: 2,
+            messages: [
+              { role: "user", content: "Historical user question" },
+              { role: "assistant", content: "Historical agent reply" },
+            ],
+          });
+        }
+        if (target.endsWith("/sessions/demo_user/sess_history_with_meta")) {
+          return jsonResponse({
+            user_id: "demo_user",
+            session_id: "sess_history_with_meta",
+            count: 2,
+            messages: [
+              { role: "user", content: "Restored question with meta" },
+              {
+                role: "assistant",
+                content: "Restored answer with full metadata",
+                memories_used: ["Restored memory entry."],
+                rag_chunks_used: ["Restored RAG snippet."],
+                applied_guidance: ["Stay concise."],
+                memory_extracted: {
+                  should_remember: true,
+                  content: "Extracted historical goal.",
+                  type: "goal",
+                  scope: "learning",
+                },
+              },
+            ],
+          });
+        }
+        if (target.endsWith("/chat") && method === "POST") {
+          return jsonResponse({
+            interaction_id: "int-live-empty",
+            response: "Live answer with genuinely zero retrieved items.",
+            memories_used: [],
+            rag_chunks_used: [],
+            applied_guidance: [],
+            memory_extracted: { should_remember: false },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${method} ${target}`);
+      });
+
+      const { unmount } = render(<Chat userId="demo_user" />);
+
+      expect(
+        await screen.findByText("Historical agent reply")
+      ).toBeInTheDocument();
+
+      // Notice appears once (on the restored assistant card, NOT on the user card)
+      const notices = screen.getAllByText(
+        "Restored from session history — retrieval metadata is not saved across reloads."
+      );
+      expect(notices).toHaveLength(1);
+      const userCard = screen
+        .getByText("Historical user question")
+        .closest("div.bg-slate-800");
+      expect(userCard).not.toHaveTextContent(
+        "Restored from session history — retrieval metadata is not saved across reloads."
+      );
+
+      // No fake zero counts and no empty Details button
+      expect(
+        screen.queryByText(/0 (memory|memories|RAG|learned)/i)
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /Details|Hide details/i })
+      ).not.toBeInTheDocument();
+
+      // Send a live message whose /chat returns genuinely empty retrieval arrays ->
+      // live message shows neither the notice nor retrieval pills
+      await user.type(
+        screen.getByLabelText("Chat message input"),
+        "New live question"
+      );
+      await user.click(screen.getByRole("button", { name: "Send message" }));
+
+      const liveReply = await screen.findByText(
+        "Live answer with genuinely zero retrieved items."
+      );
+      const liveCard = liveReply.closest("div.bg-slate-800");
+      expect(liveCard).not.toHaveTextContent(
+        "Restored from session history — retrieval metadata is not saved across reloads."
+      );
+      expect(
+        screen.getAllByText(
+          "Restored from session history — retrieval metadata is not saved across reloads."
+        )
+      ).toHaveLength(1);
+      expect(
+        screen.queryByRole("button", { name: /Details|Hide details/i })
+      ).not.toBeInTheDocument();
+
+      unmount();
+
+      // Forward compatibility: restored message containing metadata fields renders pills normally
+      localStorage.setItem(
+        "agent_active_session_id_demo_user",
+        "sess_history_with_meta"
+      );
+      render(<Chat userId="demo_user" />);
+
+      expect(
+        await screen.findByText("Restored answer with full metadata")
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText(
+          "Restored from session history — retrieval metadata is not saved across reloads."
+        )
+      ).not.toBeInTheDocument();
+      expect(screen.getByText("Memory learned")).toBeInTheDocument();
+      expect(screen.getByText("1 memory retrieved")).toBeInTheDocument();
+      expect(screen.getByText("1 learned guideline")).toBeInTheDocument();
+      expect(screen.getByText("1 RAG chunk retrieved")).toBeInTheDocument();
+    });
   });
 
   describe("G. Retrieval controls, cancellation, and response latency", () => {

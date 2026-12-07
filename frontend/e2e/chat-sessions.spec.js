@@ -154,6 +154,17 @@ test.describe("Step 4I — Chat Session Browser and Session Management", () => {
 
     await page.goto("/chat");
     await expect(page.getByText("Alpha reply from history")).toBeVisible();
+    await expect(
+      page.getByText(
+        "Restored from session history — retrieval metadata is not saved across reloads."
+      )
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: /Details|Hide details/i })
+    ).toHaveCount(0);
+    await expect(
+      page.getByText(/0 (memory|memories|RAG|learned)/i)
+    ).toHaveCount(0);
 
     await page
       .getByRole("button", { name: "Toggle conversation sessions" })
@@ -180,6 +191,14 @@ test.describe("Step 4I — Chat Session Browser and Session Management", () => {
     await page.getByRole("button", { name: "Select session sess_beta" }).click();
     await page.getByRole("button", { name: "Discard Draft & Switch" }).click();
     await expect(page.getByText("Beta hydrated reply")).toBeVisible();
+    await expect(
+      page.getByText(
+        "Restored from session history — retrieval metadata is not saved across reloads."
+      )
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: /Details|Hide details/i })
+    ).toHaveCount(0);
 
     // Delete sess_alpha (inactive) via confirmation modal
     await page
