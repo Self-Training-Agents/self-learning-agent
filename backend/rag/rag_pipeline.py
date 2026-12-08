@@ -1,9 +1,11 @@
 import hashlib
 import json
 import logging
+import math
 import os
 from typing import List, Dict, Any, Optional
 
+import backend.config as _config
 from backend.config import is_gemini_configured, MAX_INGEST_BYTES, INGEST_ALLOWED_DIR, sanitize_error_message
 from backend.db.database import db_manager, utc_now
 from backend.rag.document_loader import DocumentLoader
@@ -13,6 +15,41 @@ from backend.retrieval.contextual_retrieval import detect_context, meaningful_wo
 logger = logging.getLogger("self_learning_agent.rag")
 
 ALLOWED_INGEST_EXTENSIONS = {".txt", ".md", ".docx", ".pdf"}
+
+
+def _normalize_embedding_model_id(model_name: Optional[str]) -> str:
+    """Normalize Gemini model resource names (e.g. 'models/gemini-embedding-001' -> 'gemini-embedding-001')."""
+    if not model_name or not isinstance(model_name, str):
+        return ""
+    cleaned = model_name.strip().lower()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/"):]
+    return cleaned
+
+
+def _validate_vectors(vectors: Any, expected_count: int) -> None:
+    """Validate embedding count, finite numeric values, and uniform dimensions."""
+    if not vectors or len(vectors) != expected_count:
+        raise RuntimeError(
+            f"Embedding count mismatch: expected {expected_count}, got {len(vectors) if vectors else 0}"
+        )
+    expected_dim = None
+    for idx, vec in enumerate(vectors):
+        if (
+            not isinstance(vec, list)
+            or not vec
+            or not all(
+                isinstance(x, (int, float))
+                and not isinstance(x, bool)
+                and math.isfinite(x)
+                for x in vec
+            )
+        ):
+            raise RuntimeError(f"Invalid embedding vector at chunk {idx}.")
+        if expected_dim is None:
+            expected_dim = len(vec)
+        elif len(vec) != expected_dim:
+            raise RuntimeError("Inconsistent embedding dimensions across chunks.")
 
 
 def validate_ingest_path(file_path: str) -> str:
@@ -67,7 +104,7 @@ class RAGPipeline:
         with db_manager.read_connection() as conn:
             rows = conn.execute(
                 """
-                SELECT document_id, chunk_id, source, text, embedding_json
+                SELECT id, document_id, chunk_id, source, text, embedding_json, embedding_model
                 FROM document_chunks
                 ORDER BY id ASC
                 """
@@ -79,11 +116,13 @@ class RAGPipeline:
                 except json.JSONDecodeError:
                     emb = []
                 chunks.append({
+                    "id": r["id"],
                     "document_id": r["document_id"],
                     "chunk_id": r["chunk_id"],
                     "source": r["source"],
                     "text": r["text"],
                     "embedding": emb if isinstance(emb, list) else [],
+                    "embedding_model": r["embedding_model"],
                 })
             return chunks
 
@@ -151,8 +190,10 @@ class RAGPipeline:
 
         from backend.retrieval.embeddings import get_embeddings
         texts_to_embed = [c["text"] for c in unique_chunks]
+        active_model = (_config.EMBEDDING_MODEL_NAME or "models/gemini-embedding-001").strip()
         try:
             vectors = get_embeddings(texts_to_embed)
+            _validate_vectors(vectors, len(unique_chunks))
         except Exception as e:
             logger.error(f"Error generating embeddings for {file_path}: {sanitize_error_message(e)}")
             return False
@@ -177,8 +218,8 @@ class RAGPipeline:
             for i, chunk in enumerate(unique_chunks):
                 conn.execute(
                     """
-                    INSERT INTO document_chunks (document_id, chunk_id, source, text, embedding_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO document_chunks (document_id, chunk_id, source, text, embedding_json, embedding_model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc["document_id"],
@@ -186,12 +227,53 @@ class RAGPipeline:
                         chunk["source"],
                         chunk["text"],
                         json.dumps(vectors[i]),
+                        active_model,
                         now,
                     ),
                 )
 
         logger.info(f"Successfully ingested {len(unique_chunks)} chunks from {file_name}")
         return True
+
+    def reembed_stale_documents(self, target_model: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Safely re-embed existing chunks whose stored embedding_model does not match
+        the active embedding model space, without destructive migrations or deleting data.
+        Updates happen in a single atomic transaction only after all embeddings succeed.
+        """
+        resolved_model = (target_model or _config.EMBEDDING_MODEL_NAME or "models/gemini-embedding-001").strip()
+        target_norm = _normalize_embedding_model_id(resolved_model)
+
+        chunks = self._load_chunks_from_db()
+        stale_chunks = [
+            c for c in chunks
+            if c.get("text", "").strip()
+            and _normalize_embedding_model_id(c.get("embedding_model")) != target_norm
+        ]
+        if not stale_chunks:
+            return {"updated_chunks": 0, "target_model": resolved_model, "skipped": 0}
+
+        if not is_gemini_configured():
+            raise RuntimeError("GEMINI_API_KEY is not configured; cannot re-embed stale chunks.")
+
+        from backend.retrieval.embeddings import get_embeddings
+        texts = [c["text"] for c in stale_chunks]
+        vectors = get_embeddings(texts, model=resolved_model)
+        _validate_vectors(vectors, len(stale_chunks))
+
+        with db_manager.transaction() as conn:
+            for chunk, vec in zip(stale_chunks, vectors):
+                conn.execute(
+                    """
+                    UPDATE document_chunks
+                    SET embedding_json = ?, embedding_model = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(vec), resolved_model, chunk["id"]),
+                )
+
+        logger.info(f"Re-embedded {len(stale_chunks)} stale chunk(s) to model {resolved_model}.")
+        return {"updated_chunks": len(stale_chunks), "target_model": resolved_model, "skipped": 0}
 
     def query(self, query_text: str, top_k: int = 3, top_n_candidates: int = 10) -> List[Dict[str, Any]]:
         """
@@ -219,16 +301,30 @@ class RAGPipeline:
             logger.warning(f"Error generating query embedding ({sanitize_error_message(e)}); falling back to text matching.")
             return self._fallback_text_query(query_text, chunks, top_k)
 
+        active_model_norm = _normalize_embedding_model_id(_config.EMBEDDING_MODEL_NAME)
         scored_chunks = []
+        incompatible_count = 0
         for chunk in chunks:
             emb = chunk.get("embedding")
             if not emb:
+                continue
+            chunk_model_norm = _normalize_embedding_model_id(chunk.get("embedding_model"))
+            # Never compare vectors generated by a different/legacy embedding model space
+            if chunk_model_norm != active_model_norm:
+                incompatible_count += 1
                 continue
             sim = cosine_similarity(query_vector, emb)
             scored_chunks.append({
                 "chunk": chunk,
                 "semantic_score": sim,
             })
+
+        if incompatible_count > 0:
+            logger.warning(
+                f"Skipped vector comparison for {incompatible_count} chunk(s) embedded with an "
+                f"incompatible/legacy model space; re-embed stale documents to upgrade them to "
+                f"{_config.EMBEDDING_MODEL_NAME}."
+            )
 
         scored_chunks.sort(key=lambda x: x["semantic_score"], reverse=True)
         candidates = scored_chunks[:top_n_candidates]

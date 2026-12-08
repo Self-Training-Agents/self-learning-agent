@@ -13,7 +13,9 @@ logger = logging.getLogger("self_learning_agent")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 MODEL_NAME = (os.getenv("MODEL_NAME") or os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
-EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "models/text-embedding-004").strip()
+EMBEDDING_MODEL_NAME = (os.getenv("EMBEDDING_MODEL_NAME") or "models/gemini-embedding-001").strip()
+_raw_embedding_dim = os.getenv("EMBEDDING_OUTPUT_DIMENSIONALITY", "768").strip()
+EMBEDDING_OUTPUT_DIMENSIONALITY = int(_raw_embedding_dim) if _raw_embedding_dim else 768
 JUDGE_MODEL_NAME = (os.getenv("JUDGE_MODEL_NAME") or MODEL_NAME).strip()
 
 GEMINI_TIMEOUT_SECONDS = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "30.0"))
