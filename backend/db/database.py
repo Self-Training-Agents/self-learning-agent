@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     source TEXT NOT NULL,
     text TEXT NOT NULL,
     embedding_json TEXT NOT NULL DEFAULT '[]',
+    embedding_model TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE,
     UNIQUE(document_id, chunk_id)
@@ -216,10 +217,23 @@ class DatabaseManager:
                         (1, "initial_sqlite_schema", utc_now()),
                     )
                 self._migrate_composite_session_pk_if_needed(conn)
+                self._ensure_document_chunks_embedding_model_column(conn)
                 conn.commit()
                 self._initialized_paths.add(target)
             finally:
                 conn.close()
+
+    def _ensure_document_chunks_embedding_model_column(self, conn: sqlite3.Connection) -> None:
+        """Non-destructively add embedding_model column to document_chunks when missing."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(document_chunks)").fetchall()}
+        if "embedding_model" not in cols:
+            conn.execute("ALTER TABLE document_chunks ADD COLUMN embedding_model TEXT")
+        cur = conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE version = 4")
+        if cur.fetchone()[0] == 0:
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                (4, "document_chunks_embedding_model", utc_now()),
+            )
 
     def _migrate_composite_session_pk_if_needed(self, conn: sqlite3.Connection) -> None:
         """
