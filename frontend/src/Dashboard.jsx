@@ -1,6 +1,13 @@
 import { useState, useEffect } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
-import { API_BASE_URL, API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+import {
+  API_BASE_URL,
+  API_ENDPOINTS,
+  apiFetch,
+  buildApiHeaders,
+  notifyAuthRequired,
+  parseApiError,
+} from "./api";
 import { getCompletedInteractions } from "./interactions";
 
 function Dashboard({
@@ -46,6 +53,17 @@ function Dashboard({
         if (healthRes.ok) {
           isOnline = true;
           detailMsg = `Backend server is online and operational at ${API_BASE_URL}.`;
+          try {
+            const healthData =
+              typeof healthRes.clone === "function"
+                ? await healthRes.clone().json().catch(() => null)
+                : await healthRes.json().catch(() => null);
+            if (healthData?.auth_required) {
+              notifyAuthRequired(true);
+            }
+          } catch {
+            // Optional auth_required metadata
+          }
         } else {
           isOnline = false;
           detailMsg = await parseApiError(
@@ -65,10 +83,12 @@ function Dashboard({
 
       if (isOnline) {
         const [memResult, learnResult] = await Promise.allSettled([
-          fetch(API_ENDPOINTS.memories(userId), {
+          apiFetch(API_ENDPOINTS.memories(userId), {
             headers: buildApiHeaders(),
           }),
-          fetch(API_ENDPOINTS.learningHistory()),
+          apiFetch(API_ENDPOINTS.learningHistory(), {
+            headers: buildApiHeaders(),
+          }),
         ]);
 
         if (memResult.status === "fulfilled" && memResult.value.ok) {

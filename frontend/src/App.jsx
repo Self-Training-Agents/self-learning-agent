@@ -2,6 +2,18 @@ import { useState, useEffect, useRef, useCallback, lazy, Suspense } from "react"
 import ErrorBoundary from "./components/ErrorBoundary";
 import NotFound from "./components/NotFound";
 import PageLoadingFallback from "./components/PageLoadingFallback";
+import AuthPage from "./AuthPage";
+import {
+  AUTH_ENDPOINTS,
+  attemptTokenRefresh,
+  buildApiHeaders,
+  clearAccessToken,
+  getCsrfTokenFromCookie,
+  hasAuthSessionHint,
+  registerAuthFailureHandler,
+  registerAuthRequiredHandler,
+  setAuthSessionHint,
+} from "./api";
 
 const Dashboard = lazy(() => import("./Dashboard"));
 const Chat = lazy(() => import("./Chat"));
@@ -37,8 +49,19 @@ function App() {
   const [userId, setUserId] = useState("demo_user");
   const [prevUserId, setPrevUserId] = useState("demo_user");
   const [sidebarUserInput, setSidebarUserInput] = useState("demo_user");
+  const [authUser, setAuthUser] = useState(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authNotice, setAuthNotice] = useState("");
+  const [authRestoring, setAuthRestoring] = useState(() => hasAuthSessionHint());
+  const effectiveUserId = authUser?.user_id || userId;
+  const authUserRef = useRef(authUser);
+  const intendedPageRef = useRef(
+    route.page !== "login" && route.page !== "register" && route.page !== "not_found"
+      ? route.page
+      : "dashboard"
+  );
   const [interactionCount, setInteractionCount] = useState(() =>
-    getCompletedInteractions("demo_user")
+    getCompletedInteractions(effectiveUserId)
   );
   const [mobileNavOpen, setMobileMenuOpen] = useState(false);
   const openMobileMenuRef = useRef(null);
@@ -99,12 +122,95 @@ function App() {
   }, []);
 
   useEffect(() => {
+    authUserRef.current = authUser;
+  }, [authUser]);
+
+  useEffect(() => {
+    const unregisterFailure = registerAuthFailureHandler((msg) => {
+      setAuthUser(null);
+      setAuthRequired(true);
+      setAuthNotice(msg || "Your session has expired. Please sign in again.");
+      handleNavigate("login", { replace: true });
+    });
+
+    const unregisterRequired = registerAuthRequiredHandler(() => {
+      setAuthRequired(true);
+      if (!authUserRef.current && hasAuthSessionHint()) {
+        setAuthRestoring(true);
+        attemptTokenRefresh().then((refreshed) => {
+          if (refreshed?.user) {
+            setAuthUser(refreshed.user);
+            setAuthNotice("");
+          }
+          setAuthRestoring(false);
+        });
+      }
+    });
+
+    return () => {
+      unregisterFailure();
+      unregisterRequired();
+    };
+  }, [handleNavigate]);
+
+  useEffect(() => {
+    if (!hasAuthSessionHint()) return undefined;
+    let cancelled = false;
+    attemptTokenRefresh().then((refreshed) => {
+      if (cancelled) return;
+      if (refreshed?.user) {
+        setAuthUser(refreshed.user);
+        setAuthNotice("");
+      }
+      setAuthRestoring(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activePage !== "login" && activePage !== "register" && activePage !== "not_found") {
+      intendedPageRef.current = activePage;
+    }
+  }, [activePage]);
+
+  useEffect(() => {
     if (typeof document !== "undefined") {
       document.title = `${activeLabel} — Self-Learning Agent`;
     }
   }, [activeLabel]);
 
+  const handleAuthSuccess = (user) => {
+    setAuthUser(user);
+    setAuthNotice("");
+    setInteractionCount(getCompletedInteractions(user.user_id));
+    const target = intendedPageRef.current || "dashboard";
+    handleNavigate(target, { replace: true });
+  };
+
+  const handleLogout = async () => {
+    try {
+      const csrf = getCsrfTokenFromCookie();
+      const headers = buildApiHeaders(csrf ? { "X-CSRF-Token": csrf } : {});
+      await fetch(AUTH_ENDPOINTS.logout(), {
+        method: "POST",
+        credentials: "include",
+        headers,
+      });
+    } catch {
+      // Clear local auth state even if network request fails
+    }
+    clearAccessToken();
+    setAuthSessionHint(false);
+    setAuthUser(null);
+    setChatMounted(false);
+    setAuthNotice("You have been signed out.");
+    handleNavigate("login", { replace: true });
+  };
+
   const handleUserIdChange = (nextUserId) => {
+    if (authUser) return;
     const trimmed = typeof nextUserId === "string" ? nextUserId.trim() : "";
     if (trimmed && trimmed !== userId) {
       setUserId(trimmed);
@@ -115,6 +221,7 @@ function App() {
 
   const handleSidebarUserSubmit = (e) => {
     e.preventDefault();
+    if (authUser) return;
     const trimmed = sidebarUserInput.trim();
     if (!trimmed) {
       setSidebarUserInput(userId);
@@ -128,24 +235,24 @@ function App() {
 
   const handleInteractionCompleted = (completedUserId) => {
     const nextCount = incrementCompletedInteractions(completedUserId);
-    if (completedUserId === userId) {
+    if (completedUserId === effectiveUserId) {
       setInteractionCount(nextCount);
     }
   };
 
   const handleSyncInteractionCount = () => {
-    setInteractionCount(getCompletedInteractions(userId));
+    setInteractionCount(getCompletedInteractions(effectiveUserId));
   };
 
   useEffect(() => {
     const handleStorage = (e) => {
-      if (!e.key || e.key === getInteractionsStorageKey(userId)) {
-        setInteractionCount(getCompletedInteractions(userId));
+      if (!e.key || e.key === getInteractionsStorageKey(effectiveUserId)) {
+        setInteractionCount(getCompletedInteractions(effectiveUserId));
       }
     };
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
-  }, [userId]);
+  }, [effectiveUserId]);
 
   useEffect(() => {
     if (mobileNavOpen) {
@@ -198,6 +305,37 @@ function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [mobileNavOpen]);
+
+  if (authRestoring) {
+    return <PageLoadingFallback pageName="Account Session" />;
+  }
+
+  const isAuthRoute = activePage === "login" || activePage === "register";
+  const isProtectedBlocked = authRequired && !authUser && activePage !== "not_found";
+
+  if (isAuthRoute || isProtectedBlocked) {
+    return (
+      <AuthPage
+        mode={activePage === "register" ? "register" : "login"}
+        authRequired={authRequired}
+        notice={authNotice}
+        onModeChange={(nextMode) =>
+          handleNavigate(nextMode === "register" ? "register" : "login", {
+            replace: true,
+          })
+        }
+        onAuthSuccess={handleAuthSuccess}
+        onContinueDemo={
+          !authRequired
+            ? () => {
+                setAuthNotice("");
+                handleNavigate("dashboard", { replace: true });
+              }
+            : undefined
+        }
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-950 text-white flex flex-col md:flex-row">
@@ -309,41 +447,77 @@ function App() {
           ))}
         </nav>
 
-        {/* Global Active Profile Switcher */}
-        <form
-          onSubmit={handleSidebarUserSubmit}
-          className="mt-auto pt-4 border-t border-slate-800 space-y-2"
-        >
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <label htmlFor="activeProfileInput" className="text-slate-400 font-medium">
-              Active Profile
-            </label>
-            <span
-              className="font-mono text-teal-300 truncate max-w-[105px]"
-              title={userId}
-            >
-              {userId}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 min-w-0">
-            <input
-              id="activeProfileInput"
-              type="text"
-              value={sidebarUserInput}
-              onChange={(e) => setSidebarUserInput(e.target.value)}
-              placeholder="user_id"
-              aria-label="Active profile"
-              className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent"
-            />
+        {/* Authenticated Account Controls or Dev Profile Switcher */}
+        {authUser ? (
+          <div className="mt-auto pt-4 border-t border-slate-800 space-y-2.5">
+            <div className="space-y-0.5">
+              <p className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                Signed in as
+              </p>
+              <p
+                className="text-xs font-medium text-teal-300 truncate"
+                title={authUser.email}
+              >
+                {authUser.email}
+              </p>
+              <p
+                className="text-[11px] font-mono text-slate-400 truncate"
+                title={authUser.user_id}
+              >
+                {authUser.user_id}
+              </p>
+            </div>
             <button
-              type="submit"
-              aria-label="Apply active profile"
-              className="shrink-0 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+              type="button"
+              onClick={handleLogout}
+              className="w-full px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
             >
-              Apply
+              Sign Out
             </button>
           </div>
-        </form>
+        ) : (
+          <form
+            onSubmit={handleSidebarUserSubmit}
+            className="mt-auto pt-4 border-t border-slate-800 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <label htmlFor="activeProfileInput" className="text-slate-400 font-medium">
+                Active Profile
+              </label>
+              <span
+                className="font-mono text-teal-300 truncate max-w-[105px]"
+                title={userId}
+              >
+                {userId}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <input
+                id="activeProfileInput"
+                type="text"
+                value={sidebarUserInput}
+                onChange={(e) => setSidebarUserInput(e.target.value)}
+                placeholder="user_id"
+                aria-label="Active profile"
+                className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent"
+              />
+              <button
+                type="submit"
+                aria-label="Apply active profile"
+                className="shrink-0 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+              >
+                Apply
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleNavigate("login")}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800/70 hover:bg-slate-800 text-teal-300 border border-slate-700/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+            >
+              Sign In / Register
+            </button>
+          </form>
+        )}
       </aside>
 
       {/* Main Content */}
@@ -359,13 +533,13 @@ function App() {
           >
             <ErrorBoundary
               pageName="Chat"
-              resetKey={`${activePage === "chat" ? "active" : "hidden"}-${userId}`}
+              resetKey={`${activePage === "chat" ? "active" : "hidden"}-${effectiveUserId}`}
               onReturnToDashboard={() => handleNavigate("dashboard")}
             >
               <Suspense fallback={<PageLoadingFallback pageName="Chat" />}>
                 <Chat
-                  key={userId}
-                  userId={userId}
+                  key={effectiveUserId}
+                  userId={effectiveUserId}
                   isActive={activePage === "chat"}
                   onInteractionCompleted={handleInteractionCompleted}
                 />
@@ -377,7 +551,7 @@ function App() {
         {activePage !== "chat" && (
           <ErrorBoundary
             pageName={activeLabel}
-            resetKey={`${activePage}-${userId}`}
+            resetKey={`${activePage}-${effectiveUserId}`}
             onReturnToDashboard={
               activePage !== "dashboard"
                 ? () => handleNavigate("dashboard")
@@ -386,17 +560,22 @@ function App() {
           >
             <Suspense fallback={<PageLoadingFallback pageName={activeLabel} />}>
               {activePage === "evaluation" ? (
-                <Evaluation userId={userId} />
+                <Evaluation userId={effectiveUserId} />
               ) : activePage === "memory" ? (
-                <Memory userId={userId} onUserIdChange={handleUserIdChange} />
+                <Memory
+                  userId={effectiveUserId}
+                  onUserIdChange={handleUserIdChange}
+                  lockedUser={Boolean(authUser)}
+                />
               ) : activePage === "learning" ? (
                 <LearningHistory
-                  userId={userId}
+                  userId={effectiveUserId}
                   onUserIdChange={handleUserIdChange}
+                  lockedUser={Boolean(authUser)}
                 />
               ) : activePage === "dashboard" ? (
                 <Dashboard
-                  userId={userId}
+                  userId={effectiveUserId}
                   interactionCount={interactionCount}
                   onRefreshInteractions={handleSyncInteractionCount}
                   onNavigate={handleNavigate}

@@ -9,6 +9,7 @@ from typing import Iterator, Optional
 logger = logging.getLogger("self_learning_agent.db")
 
 DEFAULT_DB_PATH = "data/agent.db"
+LEGACY_QUARANTINE_USER_ID = "__legacy_unowned__"
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -19,8 +20,33 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 CREATE TABLE IF NOT EXISTS users (
     user_id TEXT PRIMARY KEY,
+    email TEXT,
+    password_hash TEXT,
+    is_legacy INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    role TEXT NOT NULL DEFAULT 'user',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    token_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    family_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    replaced_by TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -86,6 +112,7 @@ CREATE TABLE IF NOT EXISTS feedback (
 
 CREATE TABLE IF NOT EXISTS learning_proposals (
     proposal_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'demo_user',
     target_weakness TEXT NOT NULL,
     failure_category TEXT NOT NULL DEFAULT 'general_quality',
     proposed_rule TEXT NOT NULL,
@@ -99,16 +126,19 @@ CREATE TABLE IF NOT EXISTS learning_proposals (
 
 CREATE TABLE IF NOT EXISTS active_guidance (
     rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'demo_user',
     proposal_id TEXT,
-    rule_text TEXT NOT NULL UNIQUE,
+    rule_text TEXT NOT NULL,
     failure_category TEXT NOT NULL DEFAULT 'general_quality',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
-    FOREIGN KEY (proposal_id) REFERENCES learning_proposals(proposal_id) ON DELETE SET NULL
+    FOREIGN KEY (proposal_id) REFERENCES learning_proposals(proposal_id) ON DELETE SET NULL,
+    UNIQUE(user_id, rule_text)
 );
 
 CREATE TABLE IF NOT EXISTS evaluation_results (
     eval_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'demo_user',
     proposal_id TEXT,
     eval_type TEXT NOT NULL,
     evaluator_model TEXT NOT NULL,
@@ -126,17 +156,20 @@ CREATE TABLE IF NOT EXISTS evaluation_results (
 
 CREATE TABLE IF NOT EXISTS documents (
     document_id TEXT PRIMARY KEY,
-    filename TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL DEFAULT 'demo_user',
+    filename TEXT NOT NULL,
     source_path TEXT NOT NULL,
     doc_type TEXT NOT NULL,
     content_hash TEXT NOT NULL,
     chunk_count INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, filename)
 );
 
 CREATE TABLE IF NOT EXISTS document_chunks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     document_id TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT 'demo_user',
     chunk_id INTEGER NOT NULL,
     source TEXT NOT NULL,
     text TEXT NOT NULL,
@@ -156,6 +189,9 @@ CREATE INDEX IF NOT EXISTS idx_feedback_user_id ON feedback(user_id);
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON learning_proposals(status);
 CREATE INDEX IF NOT EXISTS idx_eval_proposal ON evaluation_results(proposal_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_document ON document_chunks(document_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_hash ON refresh_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at);
 """
 
 
@@ -218,10 +254,210 @@ class DatabaseManager:
                     )
                 self._migrate_composite_session_pk_if_needed(conn)
                 self._ensure_document_chunks_embedding_model_column(conn)
+                self._migrate_multi_user_auth_v5(conn)
                 conn.commit()
                 self._initialized_paths.add(target)
             finally:
                 conn.close()
+
+    def _migrate_multi_user_auth_v5(self, conn: sqlite3.Connection) -> None:
+        """
+        Migration v5: Add genuine multi-user authentication columns, token tables,
+        and per-user ownership isolation across documents, document_chunks,
+        learning_proposals, active_guidance, and evaluation_results.
+        Pre-existing unowned rows are quarantined under LEGACY_QUARANTINE_USER_ID.
+        """
+        now = utc_now()
+        user_cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "email" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
+        if "password_hash" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+        if "is_legacy" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_legacy INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE users SET is_legacy = 1 WHERE password_hash IS NULL")
+        if "is_active" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+        if "role" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL"
+        )
+
+        # Ensure quarantined sentinel account exists and cannot log in
+        conn.execute(
+            """
+            INSERT INTO users (user_id, email, password_hash, is_legacy, is_active, role, created_at, updated_at)
+            VALUES (?, NULL, NULL, 1, 0, 'legacy', ?, ?)
+            ON CONFLICT(user_id) DO NOTHING
+            """,
+            (LEGACY_QUARANTINE_USER_ID, now, now),
+        )
+
+        # Ensure token tables exist on upgraded DBs
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS refresh_tokens (
+                token_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                family_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT,
+                replaced_by TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+            CREATE INDEX IF NOT EXISTS idx_refresh_tokens_hash ON refresh_tokens(token_hash);
+            CREATE TABLE IF NOT EXISTS revoked_tokens (
+                jti TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at);
+            """
+        )
+
+        # Add user_id to learning_proposals & evaluation_results (quarantining pre-existing rows)
+        prop_cols = {row["name"] for row in conn.execute("PRAGMA table_info(learning_proposals)").fetchall()}
+        if "user_id" not in prop_cols:
+            conn.execute(
+                f"ALTER TABLE learning_proposals ADD COLUMN user_id TEXT NOT NULL DEFAULT '{LEGACY_QUARANTINE_USER_ID}'"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_proposals_user_status ON learning_proposals(user_id, status)"
+        )
+
+        eval_cols = {row["name"] for row in conn.execute("PRAGMA table_info(evaluation_results)").fetchall()}
+        if "user_id" not in eval_cols:
+            conn.execute(
+                f"ALTER TABLE evaluation_results ADD COLUMN user_id TEXT NOT NULL DEFAULT '{LEGACY_QUARANTINE_USER_ID}'"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_eval_user ON evaluation_results(user_id)"
+        )
+
+        # Rebuild active_guidance if upgrading from global UNIQUE(rule_text) -> UNIQUE(user_id, rule_text)
+        guid_cols = {row["name"] for row in conn.execute("PRAGMA table_info(active_guidance)").fetchall()}
+        if "user_id" not in guid_cols:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            try:
+                conn.execute(
+                    f"""
+                    CREATE TABLE active_guidance_v5 (
+                        rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id TEXT NOT NULL DEFAULT '{LEGACY_QUARANTINE_USER_ID}',
+                        proposal_id TEXT,
+                        rule_text TEXT NOT NULL,
+                        failure_category TEXT NOT NULL DEFAULT 'general_quality',
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (proposal_id) REFERENCES learning_proposals(proposal_id) ON DELETE SET NULL,
+                        UNIQUE(user_id, rule_text)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO active_guidance_v5 (
+                        rule_id, user_id, proposal_id, rule_text, failure_category, is_active, created_at
+                    )
+                    SELECT rule_id, ?, proposal_id, rule_text, failure_category, is_active, created_at
+                    FROM active_guidance
+                    """,
+                    (LEGACY_QUARANTINE_USER_ID,),
+                )
+                conn.execute("DROP TABLE active_guidance")
+                conn.execute("ALTER TABLE active_guidance_v5 RENAME TO active_guidance")
+            finally:
+                conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_guidance_user_active ON active_guidance(user_id, is_active)"
+        )
+
+        # Rebuild documents & document_chunks if upgrading from global UNIQUE(filename) -> UNIQUE(user_id, filename)
+        doc_cols = {row["name"] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
+        chunk_cols = {row["name"] for row in conn.execute("PRAGMA table_info(document_chunks)").fetchall()}
+        if "user_id" not in doc_cols or "user_id" not in chunk_cols:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            try:
+                if "user_id" not in doc_cols:
+                    conn.execute(
+                        f"""
+                        CREATE TABLE documents_v5 (
+                            document_id TEXT PRIMARY KEY,
+                            user_id TEXT NOT NULL DEFAULT '{LEGACY_QUARANTINE_USER_ID}',
+                            filename TEXT NOT NULL,
+                            source_path TEXT NOT NULL,
+                            doc_type TEXT NOT NULL,
+                            content_hash TEXT NOT NULL,
+                            chunk_count INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL,
+                            UNIQUE(user_id, filename)
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO documents_v5 (
+                            document_id, user_id, filename, source_path, doc_type, content_hash, chunk_count, created_at
+                        )
+                        SELECT document_id, ?, filename, source_path, doc_type, content_hash, chunk_count, created_at
+                        FROM documents
+                        """,
+                        (LEGACY_QUARANTINE_USER_ID,),
+                    )
+                    conn.execute("DROP TABLE documents")
+                    conn.execute("ALTER TABLE documents_v5 RENAME TO documents")
+
+                if "user_id" not in chunk_cols:
+                    conn.execute(
+                        f"""
+                        CREATE TABLE document_chunks_v5 (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            document_id TEXT NOT NULL,
+                            user_id TEXT NOT NULL DEFAULT '{LEGACY_QUARANTINE_USER_ID}',
+                            chunk_id INTEGER NOT NULL,
+                            source TEXT NOT NULL,
+                            text TEXT NOT NULL,
+                            embedding_json TEXT NOT NULL DEFAULT '[]',
+                            embedding_model TEXT,
+                            created_at TEXT NOT NULL,
+                            FOREIGN KEY (document_id) REFERENCES documents(document_id) ON DELETE CASCADE,
+                            UNIQUE(document_id, chunk_id)
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO document_chunks_v5 (
+                            id, document_id, user_id, chunk_id, source, text, embedding_json, embedding_model, created_at
+                        )
+                        SELECT c.id, c.document_id, COALESCE(d.user_id, ?), c.chunk_id, c.source, c.text,
+                               c.embedding_json, c.embedding_model, c.created_at
+                        FROM document_chunks c
+                        LEFT JOIN documents d ON d.document_id = c.document_id
+                        """,
+                        (LEGACY_QUARANTINE_USER_ID,),
+                    )
+                    conn.execute("DROP TABLE document_chunks")
+                    conn.execute("ALTER TABLE document_chunks_v5 RENAME TO document_chunks")
+            finally:
+                conn.execute("PRAGMA foreign_keys = ON;")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_document ON document_chunks(document_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_user_doc ON document_chunks(user_id, document_id)")
+
+        cur = conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE version = 5")
+        if cur.fetchone()[0] == 0:
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                (5, "multi_user_auth_and_ownership", now),
+            )
 
     def _ensure_document_chunks_embedding_model_column(self, conn: sqlite3.Connection) -> None:
         """Non-destructively add embedding_model column to document_chunks when missing."""
@@ -377,10 +613,26 @@ class DatabaseManager:
                 src.close()
         return backup_path
 
+    def verify_integrity(self, db_path: Optional[str] = None) -> bool:
+        """Run SQLite PRAGMA integrity_check on the database and return True if 'ok'."""
+        target = db_path or self.db_path
+        if not os.path.exists(target):
+            return False
+        conn = sqlite3.connect(target, timeout=30.0)
+        try:
+            row = conn.execute("PRAGMA integrity_check;").fetchone()
+            return bool(row and str(row[0]).lower() == "ok")
+        except sqlite3.DatabaseError:
+            return False
+        finally:
+            conn.close()
+
     def restore_from_backup(self, backup_path: str, db_path: Optional[str] = None) -> str:
         """Restore the SQLite database atomically from a verified backup file."""
         if not os.path.exists(backup_path):
             raise FileNotFoundError(f"Backup file not found: {backup_path}")
+        if not self.verify_integrity(backup_path):
+            raise ValueError(f"Backup file failed SQLite integrity check: {backup_path}")
         target = db_path or self.db_path
         dir_name = os.path.dirname(target)
         if dir_name:

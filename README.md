@@ -79,15 +79,16 @@ flowchart TD
 Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy_timeout = 30000ms`, automatic legacy JSON migration in `backend/db/migrations.py`):
 
 - **`schema_migrations`**: Tracks applied schema & legacy JSON import versions.
-- **`users`**: `user_id` (PK), `created_at`, `updated_at`.
-- **`sessions`**: `session_id` (PK), `user_id` (FK), `messages_json`, `created_at`, `updated_at`.
+- **`users`**: `user_id` (PK), `email` (unique partial index), `password_hash` (Argon2id), `is_legacy`, `is_active`, `role`, `created_at`, `updated_at`.
+- **`refresh_tokens`** & **`revoked_tokens`**: Stores SHA-256 hashed refresh tokens with rotation family tracking (`family_id`) and revoked JWT `jti` entries for immediate logout invalidation.
+- **`sessions`**: `(user_id, session_id)` (composite PK), `user_id` (FK), `messages_json`, `created_at`, `updated_at`.
 - **`interactions`**: `interaction_id` (PK), `user_id` (FK), `session_id` (FK), `query`, `response`, `memories_used_json`, `rag_chunks_used_json`, `applied_guidance_json`, `latency_ms`, `created_at`.
 - **`memories`**: `id` (PK), `user_id` (FK), `content`, `content_lower`, `type`, `scope`, `importance`, `confidence`, `created_at`, `updated_at`, `last_used_at`, `UNIQUE(user_id, content_lower)`.
 - **`feedback`**: `feedback_id` (PK), `interaction_id` (FK `ON DELETE SET NULL`), `interaction_ref` (UNIQUE), `user_id` (FK), `session_id`, `query`, `response`, `rating`, `failure_category`, `comment`, metadata JSON columns, `created_at`.
-- **`learning_proposals`**: `proposal_id` (PK), `target_weakness`, `failure_category`, `proposed_rule`, `rationale`, `status` (`accepted` | `rejected` | `inconclusive`), `rejection_reason`, `feedback_ids_json`, `validation_results_json`, `created_at`.
-- **`active_guidance`**: `rule_id` (PK), `proposal_id` (FK), `rule_text` (UNIQUE), `failure_category`, `is_active`, `created_at`.
-- **`evaluation_results`**: `eval_id` (PK), `proposal_id` (FK), `eval_type`, `evaluator_model`, `baseline_score`, `candidate_score`, `improvement_delta`, `total_cases`, `passed_cases`, `failed_cases`, `inconclusive`, `details_json`, `created_at`.
-- **`documents`** & **`document_chunks`**: Stores ingested document hashes/metadata and deduplicated chunk vectors (`ON DELETE CASCADE`).
+- **`learning_proposals`**: `proposal_id` (PK), `user_id`, `target_weakness`, `failure_category`, `proposed_rule`, `rationale`, `status` (`accepted` | `rejected` | `inconclusive`), `rejection_reason`, `feedback_ids_json`, `validation_results_json`, `created_at`.
+- **`active_guidance`**: `rule_id` (PK), `user_id`, `proposal_id` (FK), `rule_text`, `failure_category`, `is_active`, `created_at`, `UNIQUE(user_id, rule_text)`.
+- **`evaluation_results`**: `eval_id` (PK), `user_id`, `proposal_id` (FK), `eval_type`, `evaluator_model`, `baseline_score`, `candidate_score`, `improvement_delta`, `total_cases`, `passed_cases`, `failed_cases`, `inconclusive`, `details_json`, `created_at`.
+- **`documents`** & **`document_chunks`**: Stores per-user ingested document hashes/metadata (`UNIQUE(user_id, filename)`), deduplicated user-scoped chunk vectors, and `embedding_model` metadata (migrations v4 & v5, `ON DELETE CASCADE`).
 
 ---
 
@@ -130,17 +131,23 @@ Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy
 ## Security & Reliability
 
 - **Prompt Injection Defense**: `is_rule_safe()` and untrusted feedback sanitization block instruction-override attempts in memories, feedback, and proposed rules.
-- **Path Traversal & Ingestion Bounds**: `validate_ingest_path()` resolves canonical paths, restricts extensions (`.txt`, `.md`, `.docx`, `.pdf`), caps file size (`MAX_INGEST_BYTES`), and enforces optional `INGEST_ALLOWED_DIR`.
-- **API Key Redaction**: `sanitize_error_message()` strips Gemini API keys from logs and HTTP errors.
-- **Concurrency & Crash Safety**: SQLite WAL mode + `threading.RLock()` + `BEGIN IMMEDIATE` atomic transactions.
-- **Optional Auth & Input Limits**: `API_AUTH_TOKEN` enables `Bearer` / `X-API-Key` auth; `MAX_INPUT_CHARS`, safe ID regex, pagination, and `X-Request-ID` tracing protect endpoints.
+- **Path Traversal & Ingestion Bounds**: `validate_ingest_path()` rejects null bytes, resolves canonical paths via `os.path.realpath`, restricts extensions (`.txt`, `.md`, `.docx`, `.pdf`), caps file size (`MAX_INGEST_BYTES`), and enforces `INGEST_ALLOWED_DIR` (failing closed with HTTP 403 in `production`/`staging` when `INGEST_ALLOWED_DIR` is unset).
+- **API Key Redaction**: `sanitize_error_message()` strips Gemini API keys and auth tokens from logs and HTTP errors.
+- **Concurrency, Integrity & Backup/Recovery**: SQLite WAL mode + `threading.RLock()` + `BEGIN IMMEDIATE` atomic transactions + `PRAGMA integrity_check` verification before backup restoration. See [docs/BACKUP_AND_RECOVERY.md](docs/BACKUP_AND_RECOVERY.md).
+- **Multi-User JWT & Argon2id Authentication**: `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, and `GET /auth/me` provide per-user authentication with Argon2id password hashing (`argon2-cffi`), short-lived HS256 JWT access tokens (`sub`, `iss`, `aud`, `exp`, `jti`), `HttpOnly`/`SameSite=Lax` refresh cookies with SHA-256 token-hash storage, rotation reuse detection, CSRF double-submit protection (`X-CSRF-Token`), and immediate logout `jti` revocation. `ENVIRONMENT=production|staging` fails closed on startup and requests if `JWT_SECRET_KEY` (`>= 32` chars) is missing or placeholder, and never accepts shared `API_AUTH_TOKEN`.
+- **Complete Per-User Authorization**: In JWT mode, `user_id` is derived exclusively from the verified `sub` claim (client-supplied `user_id` mismatches return `403`), isolating sessions, memories, feedback, learning history, active guidance, RAG documents, and vector retrieval per user. Pre-v5 unowned records are quarantined under `__legacy_unowned__` — see [docs/LEGACY_DATA_MIGRATION.md](docs/LEGACY_DATA_MIGRATION.md).
 
 ---
 
 ## API Contracts
 
-- `GET /` — Service metadata (`version`, `gemini_configured`, `storage`).
-- `GET /health` — Health & DB connectivity check.
+- `GET /` — Service metadata (`version`, `gemini_configured`, `storage`, `auth_required`).
+- `GET /health` — Health, DB connectivity, and `auth_required` check.
+- `POST /auth/register` — Creates a user (Argon2id password hash) and issues access JWT + `HttpOnly` refresh cookie + CSRF cookie.
+- `POST /auth/login` — Authenticates email/password and issues access JWT + `HttpOnly` refresh cookie + CSRF cookie.
+- `POST /auth/refresh` — Validates `HttpOnly` refresh cookie + `X-CSRF-Token` header, rotates refresh token, and mints a fresh access JWT.
+- `POST /auth/logout` — Revokes refresh token family and access token `jti`, and clears auth cookies.
+- `GET /auth/me` — Returns authenticated user profile (`user_id`, `email`, `role`, `created_at`).
 - `POST /chat` — Request: `{user_id, session_id, message | messages, use_rag, use_memory}`. Response: `{interaction_id, response, memories_used, rag_chunks_used, memory_extracted, applied_guidance, latency_ms}`. Maps missing key $\rightarrow$ `503`, rate limit $\rightarrow$ `429`, timeout $\rightarrow$ `504`.
 - `GET /memories/{user_id}?limit=&offset=` — Paginated user memories.
 - `DELETE /memories/{user_id}/{memory_id}` — Deletes a specific user memory (`404` if missing).
@@ -163,7 +170,25 @@ Managed by `backend/db/database.py` (WAL mode, `PRAGMA foreign_keys = ON`, `busy
 ## Environment Variables
 
 See [`.env.example`](.env.example) for all supported variables:
-`GEMINI_API_KEY`, `MODEL_NAME`, `EMBEDDING_MODEL_NAME`, `JUDGE_MODEL_NAME`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_DELAY`, `DB_PATH`, `API_AUTH_TOKEN`, `ALLOWED_ORIGINS`, `MAX_INPUT_CHARS`, `MAX_INGEST_BYTES`, `INGEST_ALLOWED_DIR`, `MAX_MEMORIES_PER_USER`, `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`, `HOST`, `PORT`, `ENVIRONMENT`, `LOG_LEVEL`.
+`GEMINI_API_KEY`, `MODEL_NAME`, `EMBEDDING_MODEL_NAME`, `EMBEDDING_OUTPUT_DIMENSIONALITY`, `JUDGE_MODEL_NAME`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BASE_DELAY`, `DB_PATH`, `JWT_SECRET_KEY`, `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_ACCESS_TOKEN_TTL_SECONDS`, `JWT_REFRESH_TOKEN_TTL_SECONDS`, `AUTH_REQUIRED`, `API_AUTH_TOKEN`, `ALLOWED_ORIGINS`, `TRUSTED_PROXIES`, `MAX_INPUT_CHARS`, `MAX_INGEST_BYTES`, `INGEST_ALLOWED_DIR`, `MAX_MEMORIES_PER_USER`, `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`, `HOST`, `PORT`, `ENVIRONMENT`, `LOG_LEVEL`.
+
+### Development Authentication Settings
+
+When `ENVIRONMENT=development` (default):
+- `AUTH_REQUIRED=false` allows local unauthenticated demo workflows and legacy automated tests.
+- Set `AUTH_REQUIRED=true` to enforce per-user JWT authentication locally while keeping non-production conveniences (such as non-HTTPS local cookies over `http://localhost`).
+- `JWT_SECRET_KEY` defaults to a process-local random secret in `development` if unset (set an explicit `>= 32`-char secret in `.env` if you need tokens to survive server restarts).
+- `API_AUTH_TOKEN` is accepted **only** in `development` for legacy test compatibility and is completely ignored in `production`/`staging`.
+
+### Production Configuration Checklist
+
+When deploying with `ENVIRONMENT=production` (or `staging`):
+1. Set `JWT_SECRET_KEY` to a strong random secret (>= 32 characters; startup fails closed if missing or placeholder).
+2. Set `INGEST_ALLOWED_DIR` to a dedicated readable directory (e.g., `/app/data/documents`; filesystem ingestion fails closed with `403` if unset).
+3. Restrict `ALLOWED_ORIGINS` to your deployed frontend origin(s).
+4. Configure `TRUSTED_PROXIES` (comma-separated IPs/CIDRs) only if running behind a trusted reverse proxy.
+5. Mount persistent storage at `DB_PATH` (e.g., `/app/data/agent.db`) and follow [docs/BACKUP_AND_RECOVERY.md](docs/BACKUP_AND_RECOVERY.md).
+6. Never set `VITE_API_AUTH_TOKEN` or backend secrets in frontend production builds; browser clients authenticate via `/auth/login`, `/auth/register`, in-memory access JWTs, and `HttpOnly` refresh cookies.
 
 ---
 
@@ -179,11 +204,14 @@ uvicorn backend.main:app --reload
 
 # Backend (Production Container)
 docker build -t self-learning-agent-backend .
-docker run -p 8000:8000 -v $(pwd)/data:/app/data --env-file .env self-learning-agent-backend
+docker run -p 8000:8000 -v $(pwd)/data:/app/data \
+  -e JWT_SECRET_KEY=replace-with-a-32-plus-char-cryptographic-secret \
+  -e GEMINI_API_KEY=your-gemini-key \
+  --env-file .env self-learning-agent-backend
 
 # Frontend
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -200,10 +228,10 @@ python scripts/demo_self_learning.py          # deterministic offline mode
 python scripts/demo_self_learning.py --live   # live Gemini API + LLM-as-a-Judge
 
 # Frontend checks
-cd frontend && npm run lint && npm run build
+cd frontend && npm run lint && npm test && npm run build
 ```
 
-**Verified Test Suite**: `55 passed` covering unit, integration, API, mocked Gemini, retry/rate-limit, sliding-window endpoint rate limiting, constant-time API auth & security headers, composite `(user_id, session_id)` isolation, bounded memory eviction, memory deletion, guidance activation/deactivation, session persistence endpoints, RAG document management (`.txt`, `.md`, `.docx`, zip-bomb guard, `.pdf` graceful fallback without `pypdf`/`PyPDF2`), semantic conflict resolution, feedback idempotency, prompt-injection poisoning guard, long conversation history bounding, live `uvicorn` `SIGTERM` graceful shutdown & restart persistence, live retrieval & 60-scenario held-out evaluation endpoints (query params + JSON bodies), IR metrics, legacy JSON $\rightarrow$ SQLite migration, concurrency, and backup/recovery.
+**Verified Test Suite**: **96 backend tests passed** (`pytest`) + **93 frontend tests passed** (`vitest`) covering multi-user Argon2id + JWT authentication (`/auth/register`, `/auth/login`, `/auth/refresh` rotation + reuse revocation, `/auth/logout` JTI revocation, `/auth/me`), complete cross-user authorization isolation across sessions/memories/feedback/learning/guidance/RAG/chat, v4→v5 legacy quarantine migration, mocked Gemini (`gemini-embedding-001` 768-dim batch/sequential fallback), retry/rate-limit, trusted-proxy sliding-window endpoint rate limiting (`Retry-After` & `X-RateLimit-*` headers), production fail-closed startup & request enforcement, security headers, bounded memory eviction, RAG document management (`.txt`, `.md`, `.docx`, zip-bomb guard, `.pdf` graceful fallback, symlink & traversal blocking, production `INGEST_ALLOWED_DIR` fail-closed guard), semantic conflict resolution, feedback idempotency, prompt-injection poisoning guard, live `uvicorn` `SIGTERM` graceful shutdown & restart persistence, live retrieval & 60-scenario held-out evaluation endpoints, IR metrics, legacy JSON $\rightarrow$ SQLite migration, concurrency, and integrity-verified backup/recovery.
 
 **Measured Offline Performance & Learning Impact** (isolated local `uvicorn` + deterministic offline rubric):
 - `GET /health`: `0.92 ms` | `GET /memories/demo_user`: `1.01 ms` | `GET /sessions/demo_user`: `1.06 ms` | `GET /feedback`: `1.37 ms` | `GET /learning/history`: `4.08 ms`
@@ -217,4 +245,4 @@ cd frontend && npm run lint && npm run build
 - **Inference-Time Adaptation Only**: No model weight fine-tuning is performed.
 - **SQLite Single-Writer Ceiling**: WAL mode handles moderate concurrent load well, while distributed multi-instance deployments should swap `DatabaseManager` to PostgreSQL.
 - **Offline Evaluation Scope**: Deterministic rubric validation verifies prompt behavior offline; live LLM-as-a-Judge quality scoring requires a configured `GEMINI_API_KEY`.
-- **Optional PDF Parser**: `.txt`, `.md`, and `.docx` ingestion work out of the box; `.pdf` ingestion requires installing optional `pypdf` or `PyPDF2`.
+- **PDF Dependency**: `pypdf>=5.0.0` is declared in `requirements.txt` for `.pdf` extraction; if `pypdf`/`PyPDF2` is absent in an environment, `.pdf` ingestion fails gracefully while `.txt`, `.md`, and `.docx` continue working.

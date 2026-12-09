@@ -55,16 +55,37 @@ def _validate_vectors(vectors: Any, expected_count: int) -> None:
 def validate_ingest_path(file_path: str) -> str:
     """
     Validate file path against path traversal, disallowed extensions, and file-size bounds.
+    In production environments, INGEST_ALLOWED_DIR must be explicitly configured (fail-closed).
     Returns resolved canonical realpath.
     """
-    if not file_path or not file_path.strip():
+    if not file_path or not isinstance(file_path, str) or not file_path.strip():
         raise ValueError("File path cannot be empty.")
 
-    resolved = os.path.realpath(file_path.strip())
+    raw_path = file_path.strip()
+    if "\x00" in raw_path:
+        raise ValueError("File path contains invalid null byte.")
 
-    if INGEST_ALLOWED_DIR:
-        allowed_root = os.path.realpath(INGEST_ALLOWED_DIR)
-        if not (resolved == allowed_root or resolved.startswith(allowed_root + os.sep)):
+    resolved = os.path.realpath(raw_path)
+
+    allowed_dir = (
+        os.getenv("INGEST_ALLOWED_DIR", "").strip()
+        or (INGEST_ALLOWED_DIR or "").strip()
+        or getattr(_config, "INGEST_ALLOWED_DIR", "").strip()
+    )
+    if not allowed_dir:
+        if _config.is_production_environment():
+            raise PermissionError(
+                "Filesystem ingestion is disabled in production when INGEST_ALLOWED_DIR is not configured."
+            )
+    else:
+        allowed_root = os.path.realpath(allowed_dir)
+        if not os.path.isdir(allowed_root):
+            raise PermissionError("Configured INGEST_ALLOWED_DIR does not exist or is not a directory.")
+        try:
+            common = os.path.commonpath([allowed_root, resolved])
+        except ValueError:
+            raise PermissionError("File path is outside the allowed ingestion directory.")
+        if common != allowed_root or resolved == allowed_root:
             raise PermissionError("File path is outside the allowed ingestion directory.")
 
     if not os.path.exists(resolved) or not os.path.isfile(resolved):
@@ -100,15 +121,28 @@ class RAGPipeline:
         self.chunker = TextChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
         self._legacy_storage_file = storage_file
 
-    def _load_chunks_from_db(self) -> List[Dict[str, Any]]:
+    def _load_chunks_from_db(self, user_id: Optional[str] = "demo_user") -> List[Dict[str, Any]]:
+        if user_id is not None and not str(user_id).strip():
+            raise ValueError("user_id cannot be blank when querying document chunks.")
         with db_manager.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, document_id, chunk_id, source, text, embedding_json, embedding_model
-                FROM document_chunks
-                ORDER BY id ASC
-                """
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, document_id, user_id, chunk_id, source, text, embedding_json, embedding_model
+                    FROM document_chunks
+                    WHERE user_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (str(user_id).strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, document_id, user_id, chunk_id, source, text, embedding_json, embedding_model
+                    FROM document_chunks
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
             chunks = []
             for r in rows:
                 try:
@@ -118,6 +152,7 @@ class RAGPipeline:
                 chunks.append({
                     "id": r["id"],
                     "document_id": r["document_id"],
+                    "user_id": r["user_id"],
                     "chunk_id": r["chunk_id"],
                     "source": r["source"],
                     "text": r["text"],
@@ -126,30 +161,42 @@ class RAGPipeline:
                 })
             return chunks
 
-    def list_documents(self) -> List[Dict[str, Any]]:
-        """List all ingested documents and their metadata."""
+    def list_documents(self, user_id: str = "demo_user") -> List[Dict[str, Any]]:
+        """List ingested documents and metadata owned by user_id."""
+        if not user_id or not str(user_id).strip():
+            raise ValueError("user_id is required to list documents.")
+        clean_uid = str(user_id).strip()
         with db_manager.read_connection() as conn:
             rows = conn.execute(
                 """
-                SELECT document_id, filename, source_path, doc_type, chunk_count, created_at
+                SELECT document_id, user_id, filename, source_path, doc_type, chunk_count, created_at
                 FROM documents
+                WHERE user_id = ?
                 ORDER BY created_at DESC
-                """
+                """,
+                (clean_uid,),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def delete_document(self, filename: str) -> bool:
-        """Remove an ingested document and its chunks by filename."""
-        if not filename or not filename.strip():
+    def delete_document(self, filename: str, user_id: str = "demo_user") -> bool:
+        """Remove an ingested document and its chunks owned by user_id."""
+        if not filename or not filename.strip() or not user_id or not str(user_id).strip():
             return False
         with db_manager.transaction() as conn:
-            cur = conn.execute("DELETE FROM documents WHERE filename = ?", (filename.strip(),))
+            cur = conn.execute(
+                "DELETE FROM documents WHERE filename = ? AND user_id = ?",
+                (filename.strip(), str(user_id).strip()),
+            )
             return cur.rowcount > 0
 
-    def ingest_document(self, file_path: str) -> bool:
+    def ingest_document(self, file_path: str, user_id: str = "demo_user") -> bool:
         """
-        DOCUMENT -> VALIDATE -> LOAD -> CHUNK -> GEMINI EMBEDDING -> SQLITE STORAGE
+        DOCUMENT -> VALIDATE -> LOAD -> CHUNK -> GEMINI EMBEDDING -> SQLITE STORAGE (USER-SCOPED)
         """
+        if not user_id or not str(user_id).strip():
+            raise ValueError("user_id is required for document ingestion.")
+        clean_uid = str(user_id).strip()
+
         try:
             safe_path = validate_ingest_path(file_path)
             doc = self.loader.load(safe_path)
@@ -160,14 +207,14 @@ class RAGPipeline:
         file_name = doc["filename"]
         content_hash = hashlib.sha256(doc["text"].encode("utf-8")).hexdigest()
 
-        # Check duplicate document by filename or identical content hash
+        # Check duplicate document per-user by filename or identical content hash
         with db_manager.read_connection() as conn:
             existing = conn.execute(
-                "SELECT document_id FROM documents WHERE filename = ? OR content_hash = ?",
-                (file_name, content_hash),
+                "SELECT document_id FROM documents WHERE user_id = ? AND (filename = ? OR content_hash = ?)",
+                (clean_uid, file_name, content_hash),
             ).fetchone()
             if existing:
-                logger.info(f"Document '{file_name}' (or identical content) already ingested. Skipping.")
+                logger.info(f"Document '{file_name}' (or identical content) already ingested for user. Skipping.")
                 return True
 
         chunks = self.chunker.chunk_document(doc)
@@ -200,13 +247,15 @@ class RAGPipeline:
 
         now = utc_now()
         with db_manager.transaction() as conn:
+            db_manager.ensure_user_and_session(conn, clean_uid)
             conn.execute(
                 """
-                INSERT INTO documents (document_id, filename, source_path, doc_type, content_hash, chunk_count, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO documents (document_id, user_id, filename, source_path, doc_type, content_hash, chunk_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc["document_id"],
+                    clean_uid,
                     file_name,
                     safe_path,
                     doc["type"],
@@ -218,11 +267,12 @@ class RAGPipeline:
             for i, chunk in enumerate(unique_chunks):
                 conn.execute(
                     """
-                    INSERT INTO document_chunks (document_id, chunk_id, source, text, embedding_json, embedding_model, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO document_chunks (document_id, user_id, chunk_id, source, text, embedding_json, embedding_model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc["document_id"],
+                        clean_uid,
                         i,
                         chunk["source"],
                         chunk["text"],
@@ -235,7 +285,11 @@ class RAGPipeline:
         logger.info(f"Successfully ingested {len(unique_chunks)} chunks from {file_name}")
         return True
 
-    def reembed_stale_documents(self, target_model: Optional[str] = None) -> Dict[str, Any]:
+    def reembed_stale_documents(
+        self,
+        target_model: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Safely re-embed existing chunks whose stored embedding_model does not match
         the active embedding model space, without destructive migrations or deleting data.
@@ -244,7 +298,7 @@ class RAGPipeline:
         resolved_model = (target_model or _config.EMBEDDING_MODEL_NAME or "models/gemini-embedding-001").strip()
         target_norm = _normalize_embedding_model_id(resolved_model)
 
-        chunks = self._load_chunks_from_db()
+        chunks = self._load_chunks_from_db(user_id=user_id)
         stale_chunks = [
             c for c in chunks
             if c.get("text", "").strip()
@@ -275,16 +329,25 @@ class RAGPipeline:
         logger.info(f"Re-embedded {len(stale_chunks)} stale chunk(s) to model {resolved_model}.")
         return {"updated_chunks": len(stale_chunks), "target_model": resolved_model, "skipped": 0}
 
-    def query(self, query_text: str, top_k: int = 3, top_n_candidates: int = 10) -> List[Dict[str, Any]]:
+    def query(
+        self,
+        query_text: str,
+        top_k: int = 3,
+        top_n_candidates: int = 10,
+        user_id: str = "demo_user",
+    ) -> List[Dict[str, Any]]:
         """
         QUERY -> EMBEDDING -> SEMANTIC SIMILARITY -> CONTEXTUAL RERANKING -> TOP RELEVANT CHUNKS
+        Strictly scoped to chunks owned by user_id.
         """
         if not query_text or not query_text.strip():
             return []
+        if not user_id or not str(user_id).strip():
+            raise ValueError("user_id is required for RAG query.")
         top_k = max(1, int(top_k))
         top_n_candidates = max(top_k, int(top_n_candidates))
 
-        chunks = self._load_chunks_from_db()
+        chunks = self._load_chunks_from_db(user_id=str(user_id).strip())
         if not chunks:
             return []
 

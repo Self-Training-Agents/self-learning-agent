@@ -13,6 +13,9 @@ httpx2==2.12.0
 idna==3.19
 jiter==0.17.0
 google-genai
+pypdf>=5.0.0
+PyJWT>=2.9.0
+argon2-cffi>=23.1.0
 pydantic==2.13.5
 pydantic_core==2.46.5
 python-dotenv==1.2.3

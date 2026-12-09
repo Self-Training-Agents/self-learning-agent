@@ -18,6 +18,9 @@ def isolated_storage(tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.delenv("API_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("INGEST_ALLOWED_DIR", raising=False)
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
 
     import backend.config as backend_config
     from backend.db.database import db_manager

@@ -124,9 +124,15 @@ class InteractionStore:
                 "latency_ms": row["latency_ms"],
             }
 
-    def count_interactions(self) -> int:
+    def count_interactions(self, user_id: Optional[str] = None) -> int:
         with db_manager.read_connection() as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM interactions").fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM interactions WHERE user_id = ?",
+                    (user_id.strip(),),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) AS cnt FROM interactions").fetchone()
             return int(row["cnt"]) if row else 0
 
 
@@ -158,15 +164,26 @@ class FeedbackStore:
             "metadata": json.loads(row["metadata_json"]),
         }
 
-    def load_feedback(self, limit: Optional[int] = None, offset: int = 0) -> List[Dict[str, Any]]:
+    def load_feedback(
+        self,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        user_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         with db_manager.read_connection() as conn:
+            where = "WHERE user_id = ? " if user_id is not None else ""
+            params: List[Any] = [user_id.strip()] if user_id is not None else []
             if limit is not None:
+                params.extend([int(limit), int(offset)])
                 rows = conn.execute(
-                    "SELECT * FROM feedback ORDER BY created_at ASC LIMIT ? OFFSET ?",
-                    (int(limit), int(offset)),
+                    f"SELECT * FROM feedback {where}ORDER BY created_at ASC LIMIT ? OFFSET ?",
+                    tuple(params),
                 ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM feedback ORDER BY created_at ASC").fetchall()
+                rows = conn.execute(
+                    f"SELECT * FROM feedback {where}ORDER BY created_at ASC",
+                    tuple(params),
+                ).fetchall()
             return [self._row_to_dict(r) for r in rows]
 
     def has_feedback_for_interaction(self, interaction_id: str) -> bool:
@@ -282,17 +299,31 @@ class FeedbackStore:
             "metadata": metadata or {},
         }
 
-    def get_negative_feedback(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_negative_feedback(
+        self,
+        limit: int = 50,
+        user_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         with db_manager.read_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM feedback WHERE rating = 'negative' ORDER BY created_at DESC LIMIT ?",
-                (int(limit),),
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM feedback WHERE rating = 'negative' AND user_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (user_id.strip(), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM feedback WHERE rating = 'negative' ORDER BY created_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
             return [self._row_to_dict(r) for r in reversed(rows)]
 
-    def get_negative_feedback_clusters(self, limit: int = 50) -> Dict[str, List[Dict[str, Any]]]:
+    def get_negative_feedback_clusters(
+        self,
+        limit: int = 50,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
         """Group negative feedback by diagnosed failure_category."""
-        negatives = self.get_negative_feedback(limit=limit)
+        negatives = self.get_negative_feedback(limit=limit, user_id=user_id)
         clusters: Dict[str, List[Dict[str, Any]]] = {}
         for fb in negatives:
             cat = fb.get("failure_category") or categorize_failure(
@@ -301,11 +332,17 @@ class FeedbackStore:
             clusters.setdefault(cat, []).append(fb)
         return clusters
 
-    def get_feedback_stats(self) -> Dict[str, Any]:
+    def get_feedback_stats(self, user_id: Optional[str] = None) -> Dict[str, Any]:
         with db_manager.read_connection() as conn:
-            rows = conn.execute(
-                "SELECT rating, failure_category, COUNT(*) AS cnt FROM feedback GROUP BY rating, failure_category"
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT rating, failure_category, COUNT(*) AS cnt FROM feedback WHERE user_id = ? GROUP BY rating, failure_category",
+                    (user_id.strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT rating, failure_category, COUNT(*) AS cnt FROM feedback GROUP BY rating, failure_category"
+                ).fetchall()
             total = 0
             positive = 0
             negative = 0

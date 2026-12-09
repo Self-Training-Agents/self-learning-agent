@@ -1,21 +1,30 @@
 import hmac
+import ipaddress
 import logging
+import math
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from typing import Any, Deque, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Path, Query, Request, status
+from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from backend.agent.agent import run_agent
+from backend.auth import (
+    AuthTokenError,
+    DuplicateEmailError,
+    auth_service,
+)
 from backend.config import (
     API_AUTH_TOKEN,
     GeminiAPIError,
@@ -27,8 +36,15 @@ from backend.config import (
     RATE_LIMIT_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
     get_allowed_origins,
+    get_api_auth_token,
+    get_jwt_refresh_ttl_seconds,
+    get_trusted_proxies,
+    is_auth_required,
     is_gemini_configured,
+    is_production_environment,
+    is_valid_api_auth_token,
     sanitize_error_message,
+    validate_security_config,
 )
 from backend.db.database import db_manager
 from backend.db.migrations import migrate_json_to_sqlite
@@ -73,6 +89,7 @@ def _validate_identifier(val: str, field_name: str = "identifier") -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_security_config()
     db_manager.ensure_initialized()
     # Migrate any legacy JSON files only if DB is not a temporary test DB
     if os.path.exists("data/memory.json") or os.path.exists("data/feedback_store.json"):
@@ -146,61 +163,261 @@ class SlidingWindowRateLimiter:
         with self._lock:
             self._buckets.clear()
 
-    def check(self, key: str) -> None:
+    def check(self, key: str) -> Optional[Tuple[int, int, int]]:
         max_req = int(os.getenv("RATE_LIMIT_REQUESTS", RATE_LIMIT_REQUESTS))
         window = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", RATE_LIMIT_WINDOW_SECONDS))
         if max_req <= 0 or window <= 0:
-            return
+            return None
 
         now = time.monotonic()
         cutoff = now - window
         with self._lock:
+            if len(self._buckets) > 1024:
+                stale_keys = [
+                    k for k, bucket in self._buckets.items()
+                    if not bucket or bucket[-1] <= cutoff
+                ]
+                for k in stale_keys:
+                    del self._buckets[k]
+
             dq = self._buckets[key]
             while dq and dq[0] <= cutoff:
                 dq.popleft()
             if len(dq) >= max_req:
-                retry_after = max(1, int(window - (now - dq[0])))
+                retry_after = max(1, int(math.ceil(window - (now - dq[0]))))
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail="Rate limit exceeded. Please retry later.",
-                    headers={"Retry-After": str(retry_after)},
+                    headers={
+                        "Retry-After": str(retry_after),
+                        "X-RateLimit-Limit": str(max_req),
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(retry_after),
+                    },
                 )
             dq.append(now)
+            remaining = max(0, max_req - len(dq))
+            reset_after = max(1, int(math.ceil(window - (now - dq[0]))))
+            return max_req, remaining, reset_after
 
 
 rate_limiter = SlidingWindowRateLimiter()
 
 
-def enforce_rate_limit(request: Request) -> None:
-    client_host = request.client.host if request.client else "unknown"
-    rate_limiter.check(client_host)
+def _is_trusted_proxy(ip_str: str) -> bool:
+    """Return True if the direct peer IP belongs to configured TRUSTED_PROXIES."""
+    if not ip_str:
+        return False
+    trusted = get_trusted_proxies()
+    if not trusted:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in trusted)
 
 
-# ─── Optional API Auth Dependency ─────────────────────────────────────────────
+def get_client_ip(request: Request) -> str:
+    """
+    Identify the client IP safely for rate limiting.
+    Forwarded headers (X-Forwarded-For / X-Real-IP) are ONLY trusted when the
+    direct TCP peer is listed in TRUSTED_PROXIES, preventing header spoofing.
+    """
+    peer_ip = request.client.host if request.client and request.client.host else "unknown"
+    if not _is_trusted_proxy(peer_ip):
+        return peer_ip
+
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff:
+        # Walk right-to-left through proxies, returning the first untrusted valid IP
+        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        for hop in reversed(hops):
+            try:
+                ipaddress.ip_address(hop)
+            except ValueError:
+                continue
+            if not _is_trusted_proxy(hop):
+                return hop
+        # If all hops were trusted proxies, use the left-most valid IP
+        for hop in hops:
+            try:
+                ipaddress.ip_address(hop)
+                return hop
+            except ValueError:
+                continue
+
+    x_real_ip = request.headers.get("X-Real-IP", "").strip()
+    if x_real_ip:
+        try:
+            ipaddress.ip_address(x_real_ip)
+            return x_real_ip
+        except ValueError:
+            pass
+
+    return peer_ip
+
+
+def enforce_rate_limit(request: Request, response: Response) -> None:
+    client_ip = get_client_ip(request)
+    rate_info = rate_limiter.check(client_ip)
+    if rate_info is not None:
+        limit, remaining, reset_after = rate_info
+        response.headers["X-RateLimit-Limit"] = str(limit)
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
+        response.headers["X-RateLimit-Reset"] = str(reset_after)
+
+
+# ─── API Authentication Dependency ────────────────────────────────────────────
+
+REFRESH_COOKIE_NAME = "sla_refresh_token"
+CSRF_COOKIE_NAME = "sla_csrf_token"
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    """Verified authentication context derived from server-validated credentials."""
+    authenticated: bool
+    auth_mode: str  # "jwt" | "legacy_dev_token" | "dev_open"
+    user_id: Optional[str] = None
+    email: Optional[str] = None
+    role: str = "user"
+    jti: Optional[str] = None
+
 
 def verify_api_auth(
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None),
-) -> None:
+) -> AuthContext:
     """
-    Enforce constant-time Bearer/X-API-Key authentication when API_AUTH_TOKEN is configured.
-    When API_AUTH_TOKEN is unset, local demonstration mode remains accessible.
+    Authenticate requests via per-user JWT Bearer tokens.
+    - Production/staging: strictly requires a valid non-revoked JWT access token.
+      Shared API_AUTH_TOKEN is never accepted in production/staging.
+    - Development: verifies JWT when supplied; supports legacy API_AUTH_TOKEN and
+      open local demo mode ONLY when AUTH_REQUIRED is not enabled.
     """
-    configured_token = os.getenv("API_AUTH_TOKEN", API_AUTH_TOKEN).strip()
-    if not configured_token:
-        return
+    bearer_token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_token = authorization[7:].strip()
 
-    supplied = ""
+    if is_production_environment():
+        if not bearer_token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        try:
+            claims = auth_service.decode_access_token(bearer_token)
+        except AuthTokenError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+        return AuthContext(
+            authenticated=True,
+            auth_mode="jwt",
+            user_id=claims["user_id"],
+            email=claims["email"],
+            role=claims["role"],
+            jti=claims["jti"],
+        )
+
+    configured_legacy_token = get_api_auth_token()
+
+    if bearer_token:
+        if is_valid_api_auth_token(configured_legacy_token) and hmac.compare_digest(
+            bearer_token.encode("utf-8"), configured_legacy_token.encode("utf-8")
+        ):
+            return AuthContext(authenticated=True, auth_mode="legacy_dev_token", user_id=None)
+
+        try:
+            claims = auth_service.decode_access_token(bearer_token)
+        except AuthTokenError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+        return AuthContext(
+            authenticated=True,
+            auth_mode="jwt",
+            user_id=claims["user_id"],
+            email=claims["email"],
+            role=claims["role"],
+            jti=claims["jti"],
+        )
+
     if x_api_key:
-        supplied = x_api_key.strip()
-    elif authorization and authorization.lower().startswith("bearer "):
-        supplied = authorization[7:].strip()
-
-    if not hmac.compare_digest(supplied.encode("utf-8"), configured_token.encode("utf-8")):
+        if is_valid_api_auth_token(configured_legacy_token) and hmac.compare_digest(
+            x_api_key.strip().encode("utf-8"), configured_legacy_token.encode("utf-8")
+        ):
+            return AuthContext(authenticated=True, auth_mode="legacy_dev_token", user_id=None)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if is_auth_required() or is_valid_api_auth_token(configured_legacy_token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing authentication credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return AuthContext(authenticated=False, auth_mode="dev_open", user_id=None)
+
+
+def _resolve_authorized_user(
+    auth: AuthContext,
+    requested_user_id: Optional[str] = None,
+    default_dev_user: str = "demo_user",
+) -> str:
+    """
+    Derive authoritative user_id from AuthContext in JWT mode and block any attempt
+    to manipulate user_id to access another user's resources.
+    """
+    if auth.auth_mode == "jwt":
+        if not auth.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication subject.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if requested_user_id is not None and requested_user_id.strip() != auth.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: cannot access or modify another user's resources.",
+            )
+        return auth.user_id
+
+    return (requested_user_id or default_dev_user).strip()
+
+
+def _scope_user_for_shared_endpoint(auth: AuthContext) -> Optional[str]:
+    """Return strict user_id in JWT mode, or None for local unauthenticated dev pool."""
+    if auth.auth_mode == "jwt":
+        if not auth.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication subject.",
+            )
+        return auth.user_id
+    return None
+
+
+def _scope_user_for_rag(auth: AuthContext) -> str:
+    """Return strict user_id in JWT mode, or 'demo_user' in local dev mode."""
+    if auth.auth_mode == "jwt":
+        if not auth.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication subject.",
+            )
+        return auth.user_id
+    return "demo_user"
 
 
 # ─── Exception Handlers ───────────────────────────────────────────────────────
@@ -295,7 +512,7 @@ class EvaluationConfig(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    user_id: str = Field(default="demo_user", min_length=1, max_length=64)
+    user_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
     session_id: str = Field(default="default", min_length=1, max_length=64)
     messages: Optional[List[Message]] = Field(default=None, max_length=50)
     message: Optional[str] = Field(default=None, max_length=MAX_INPUT_CHARS)
@@ -303,10 +520,44 @@ class ChatRequest(BaseModel):
     use_memory: Optional[bool] = True
     evaluation: Optional[EvaluationConfig] = None
 
-    @field_validator("user_id", "session_id")
+    @field_validator("user_id")
     @classmethod
-    def clean_ids(cls, v: str) -> str:
+    def clean_uid(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
         return _validate_identifier(v, "Identifier")
+
+    @field_validator("session_id")
+    @classmethod
+    def clean_sid(cls, v: str) -> str:
+        return _validate_identifier(v, "Identifier")
+
+
+class AuthCredentialsRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: Optional[str] = Field(default=None, max_length=512)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = Field(default=None, max_length=512)
+
+
+class AuthUserProfile(BaseModel):
+    user_id: str
+    email: str
+    role: str = "user"
+    created_at: Optional[str] = None
+
+
+class AuthSessionResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: AuthUserProfile
 
 
 class ChatResponse(BaseModel):
@@ -334,8 +585,8 @@ class FeedbackRequest(BaseModel):
     response: Optional[str] = Field(default=None, max_length=MAX_INPUT_CHARS * 2)
     rating: str
     comment: Optional[str] = Field(default=None, max_length=2000)
-    user_id: Optional[str] = Field(default="demo_user", max_length=64)
-    session_id: Optional[str] = Field(default="default", max_length=64)
+    user_id: Optional[str] = Field(default=None, max_length=64)
+    session_id: Optional[str] = Field(default=None, max_length=64)
 
     @field_validator("user_id", "session_id")
     @classmethod
@@ -396,14 +647,46 @@ class HeldOutEvaluationRequest(BaseModel):
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
 
+def _set_auth_cookies(response: Response, refresh_token: str) -> str:
+    """Attach HttpOnly refresh cookie and double-submit CSRF cookie."""
+    secure_cookie = is_production_environment()
+    max_age = get_jwt_refresh_ttl_seconds()
+    csrf_token = secrets.token_urlsafe(32)
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME,
+        value=refresh_token,
+        httponly=True,
+        secure=secure_cookie,
+        samesite="lax",
+        path="/auth",
+        max_age=max_age,
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=csrf_token,
+        httponly=False,
+        secure=secure_cookie,
+        samesite="lax",
+        path="/",
+        max_age=max_age,
+    )
+    return csrf_token
+
+
+def _clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie(key=REFRESH_COOKIE_NAME, path="/auth")
+    response.delete_cookie(key=CSRF_COOKIE_NAME, path="/")
+
+
 @app.get("/")
 def root():
     return {
         "status": "online",
         "service": "self-learning-agent",
-        "version": "2.3.0",
+        "version": "2.4.0",
         "gemini_configured": is_gemini_configured(),
         "storage": "sqlite",
+        "auth_required": is_auth_required(),
     }
 
 
@@ -418,16 +701,168 @@ def health():
         "status": "healthy" if db_ok else "degraded",
         "database": "connected" if db_ok else "error",
         "gemini_configured": is_gemini_configured(),
+        "auth_required": is_auth_required(),
     }
 
 
-@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
-def chat(request: ChatRequest):
+# ─── Multi-User Authentication Endpoints ──────────────────────────────────────
+
+@app.post("/auth/register", response_model=AuthSessionResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(enforce_rate_limit)])
+def register(request: AuthCredentialsRequest, response: Response):
+    """Register a new user with Argon2 password hashing and issue session tokens."""
+    try:
+        user = auth_service.register_user(request.email, request.password)
+    except DuplicateEmailError as dup:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(dup))
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+    session = auth_service.issue_session_tokens(user)
+    _set_auth_cookies(response, session["refresh_token"])
+    return AuthSessionResponse(
+        access_token=session["access_token"],
+        token_type=session["token_type"],
+        expires_in=session["expires_in"],
+        user=AuthUserProfile(**user),
+    )
+
+
+@app.post("/auth/login", response_model=AuthSessionResponse, dependencies=[Depends(enforce_rate_limit)])
+def login(request: AuthCredentialsRequest, response: Response):
+    """Authenticate an existing user with constant-time Argon2 verification."""
+    user = auth_service.authenticate_user(request.email, request.password)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    session = auth_service.issue_session_tokens(user)
+    _set_auth_cookies(response, session["refresh_token"])
+    return AuthSessionResponse(
+        access_token=session["access_token"],
+        token_type=session["token_type"],
+        expires_in=session["expires_in"],
+        user=AuthUserProfile(**user),
+    )
+
+
+@app.post("/auth/refresh", response_model=AuthSessionResponse, dependencies=[Depends(enforce_rate_limit)])
+def refresh_auth_session(
+    response: Response,
+    body: Optional[RefreshRequest] = Body(default=None),
+    sla_refresh_token: Optional[str] = Cookie(default=None),
+    sla_csrf_token: Optional[str] = Cookie(default=None),
+    x_csrf_token: Optional[str] = Header(default=None),
+):
+    """Rotate refresh token and issue a fresh short-lived JWT access token."""
+    raw_token = (body.refresh_token if body and body.refresh_token else None)
+    used_cookie = False
+    if not raw_token and sla_refresh_token:
+        raw_token = sla_refresh_token
+        used_cookie = True
+
+    if used_cookie:
+        if (
+            not sla_csrf_token
+            or not x_csrf_token
+            or not hmac.compare_digest(x_csrf_token.strip().encode("utf-8"), sla_csrf_token.strip().encode("utf-8"))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF verification failed.",
+            )
+
+    if not raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing refresh token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        rotated = auth_service.rotate_refresh_token(raw_token)
+    except AuthTokenError as exc:
+        _clear_auth_cookies(response)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    _set_auth_cookies(response, rotated["refresh_token"])
+    return AuthSessionResponse(
+        access_token=rotated["access_token"],
+        token_type=rotated["token_type"],
+        expires_in=rotated["expires_in"],
+        user=AuthUserProfile(**rotated["user"]),
+    )
+
+
+@app.post("/auth/logout")
+def logout(
+    response: Response,
+    body: Optional[LogoutRequest] = Body(default=None),
+    authorization: Optional[str] = Header(default=None),
+    sla_refresh_token: Optional[str] = Cookie(default=None),
+    sla_csrf_token: Optional[str] = Cookie(default=None),
+    x_csrf_token: Optional[str] = Header(default=None),
+):
+    """Revoke active refresh token family and access token JTI, and clear auth cookies."""
+    access_token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        access_token = authorization[7:].strip()
+
+    raw_refresh = body.refresh_token if body and body.refresh_token else sla_refresh_token
+    if sla_refresh_token and not (body and body.refresh_token) and not access_token:
+        if (
+            not sla_csrf_token
+            or not x_csrf_token
+            or not hmac.compare_digest(x_csrf_token.strip().encode("utf-8"), sla_csrf_token.strip().encode("utf-8"))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF verification failed.",
+            )
+
+    auth_service.revoke_credentials(
+        raw_refresh_token=raw_refresh,
+        access_token=access_token or None,
+    )
+    _clear_auth_cookies(response)
+    return {"success": True, "message": "Logged out successfully."}
+
+
+@app.get("/auth/me", response_model=AuthUserProfile)
+def get_authenticated_me(auth: AuthContext = Depends(verify_api_auth)):
+    """Return ONLY the verified authenticated user's profile information."""
+    if auth.auth_mode != "jwt" or not auth.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    profile = auth_service.get_user_profile(auth.user_id)
+    if not profile:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user not found.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return AuthUserProfile(**profile)
+
+
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(enforce_rate_limit)])
+def chat(request: ChatRequest, auth: AuthContext = Depends(verify_api_auth)):
     """
     Main chat endpoint backed by persistent SQLite sessions, memories, RAG,
-    and validated behavioral guidance.
+    and validated behavioral guidance, scoped strictly to the authenticated user.
     """
     start_time = time.perf_counter()
+    effective_user_id = _resolve_authorized_user(auth, request.user_id)
+    rag_owner_id = _scope_user_for_rag(auth)
+    guidance_scope_uid = _scope_user_for_shared_endpoint(auth)
 
     if request.message and request.message.strip():
         user_msg = request.message.strip()
@@ -437,7 +872,7 @@ def chat(request: ChatRequest):
                 detail=f"Message exceeds maximum length of {MAX_INPUT_CHARS} characters.",
             )
         messages = session_store.append_messages(
-            request.user_id,
+            effective_user_id,
             request.session_id,
             [{"role": "user", "content": user_msg}],
         )
@@ -466,8 +901,8 @@ def chat(request: ChatRequest):
         try:
             extracted = extract_memory(latest_user_msg)
             if extracted and extracted.get("should_remember") and extracted.get("content"):
-                save_memory(request.user_id, extracted)
-                logger.info(f"Saved memory for user {request.user_id}")
+                save_memory(effective_user_id, extracted)
+                logger.info(f"Saved memory for user {effective_user_id}")
         except Exception as e:
             logger.warning(f"Memory extraction failed gracefully: {sanitize_error_message(e)}")
             extracted = None
@@ -478,7 +913,7 @@ def chat(request: ChatRequest):
     if request.use_memory and latest_user_msg:
         try:
             ranked = combined_rerank_search(
-                user_id=request.user_id,
+                user_id=effective_user_id,
                 query=latest_user_msg,
                 top_k=5,
                 session_messages=messages,
@@ -487,18 +922,18 @@ def chat(request: ChatRequest):
             memories_used = [m.get("content", "") for m in memories if m.get("content")]
 
             for content in memories_used:
-                mark_memory_used(request.user_id, content)
+                mark_memory_used(effective_user_id, content)
         except Exception as e:
             logger.warning(f"Memory retrieval failed gracefully: {sanitize_error_message(e)}")
             memories = []
             memories_used = []
 
-    # 3. Retrieve relevant RAG document chunks
+    # 3. Retrieve relevant RAG document chunks (strictly owner-scoped)
     rag_chunks = []
     rag_chunks_used = []
     if request.use_rag and latest_user_msg:
         try:
-            rag_results = rag.query(latest_user_msg, top_k=3)
+            rag_results = rag.query(latest_user_msg, top_k=3, user_id=rag_owner_id)
             rag_chunks = rag_results
             rag_chunks_used = [
                 r.get("text", "")[:120] + "..." if len(r.get("text", "")) > 120 else r.get("text", "")
@@ -517,7 +952,7 @@ def chat(request: ChatRequest):
             detail="Gemini API is not configured. Please set GEMINI_API_KEY in your environment.",
         )
 
-    active_guidance = learning_history_store.get_active_guidance()
+    active_guidance = learning_history_store.get_active_guidance(user_id=guidance_scope_uid)
 
     try:
         response_text = run_agent(
@@ -556,7 +991,7 @@ def chat(request: ChatRequest):
     # 5. Persist assistant turn & interaction metadata
     if request.message:
         session_store.append_messages(
-            request.user_id,
+            effective_user_id,
             request.session_id,
             [{"role": "assistant", "content": response_text}],
         )
@@ -566,7 +1001,7 @@ def chat(request: ChatRequest):
 
     interaction_store.record_interaction(
         interaction_id=interaction_id,
-        user_id=request.user_id,
+        user_id=effective_user_id,
         session_id=request.session_id,
         query=latest_user_msg,
         response=response_text,
@@ -589,9 +1024,10 @@ def chat(request: ChatRequest):
 
 # ─── Document Ingestion Endpoint ──────────────────────────────────────────────
 
-@app.post("/ingest", response_model=IngestResponse, dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
-def ingest_document(request: IngestRequest):
-    """Safely validate and ingest a document into the SQLite RAG vector store."""
+@app.post("/ingest", response_model=IngestResponse, dependencies=[Depends(enforce_rate_limit)])
+def ingest_document(request: IngestRequest, auth: AuthContext = Depends(verify_api_auth)):
+    """Safely validate and ingest a document into the authenticated user's SQLite RAG store."""
+    rag_owner_id = _scope_user_for_rag(auth)
     try:
         validate_ingest_path(request.file_path)
     except FileNotFoundError as fnf:
@@ -601,7 +1037,7 @@ def ingest_document(request: IngestRequest):
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
-    success = rag.ingest_document(request.file_path)
+    success = rag.ingest_document(request.file_path, user_id=rag_owner_id)
     if success:
         return IngestResponse(success=True, message="Document ingested successfully.")
 
@@ -611,20 +1047,22 @@ def ingest_document(request: IngestRequest):
     )
 
 
-@app.get("/documents", dependencies=[Depends(verify_api_auth)])
-def list_documents():
-    """List all ingested RAG documents and metadata."""
-    docs = rag.list_documents()
+@app.get("/documents")
+def list_documents(auth: AuthContext = Depends(verify_api_auth)):
+    """List ingested RAG documents and metadata owned by the authenticated user."""
+    rag_owner_id = _scope_user_for_rag(auth)
+    docs = rag.list_documents(user_id=rag_owner_id)
     return {"count": len(docs), "documents": docs}
 
 
-@app.delete("/documents/{filename}", dependencies=[Depends(verify_api_auth)])
-def remove_document(filename: str):
-    """Remove an ingested RAG document and its chunks by filename."""
+@app.delete("/documents/{filename}")
+def remove_document(filename: str, auth: AuthContext = Depends(verify_api_auth)):
+    """Remove an ingested RAG document and its chunks owned by the authenticated user."""
+    rag_owner_id = _scope_user_for_rag(auth)
     clean_name = (filename or "").strip()
     if not clean_name or "/" in clean_name or "\\" in clean_name or ".." in clean_name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename.")
-    deleted = rag.delete_document(clean_name)
+    deleted = rag.delete_document(clean_name, user_id=rag_owner_id)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
     return {"success": True, "filename": clean_name}
@@ -632,18 +1070,20 @@ def remove_document(filename: str):
 
 # ─── Memory Endpoints ─────────────────────────────────────────────────────────
 
-@app.get("/memories/{user_id}", dependencies=[Depends(verify_api_auth)])
+@app.get("/memories/{user_id}")
 def get_memories(
     user_id: str,
     limit: Optional[int] = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    auth: AuthContext = Depends(verify_api_auth),
 ):
-    """Returns stored memories for a given user with optional pagination."""
+    """Returns stored memories for the authorized user with optional pagination."""
     try:
         clean_uid = _validate_identifier(user_id, "user_id")
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
+    clean_uid = _resolve_authorized_user(auth, clean_uid)
     all_memories = load_memories(clean_uid)
     paginated = all_memories[offset : offset + limit] if limit is not None else all_memories[offset:]
     return {
@@ -653,14 +1093,15 @@ def get_memories(
     }
 
 
-@app.delete("/memories/{user_id}/{memory_id}", dependencies=[Depends(verify_api_auth)])
-def remove_memory(user_id: str, memory_id: int):
-    """Delete a specific memory item belonging to user_id."""
+@app.delete("/memories/{user_id}/{memory_id}")
+def remove_memory(user_id: str, memory_id: int, auth: AuthContext = Depends(verify_api_auth)):
+    """Delete a specific memory item belonging to the authorized user."""
     try:
         clean_uid = _validate_identifier(user_id, "user_id")
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
+    clean_uid = _resolve_authorized_user(auth, clean_uid)
     deleted = delete_memory(clean_uid, memory_id=memory_id)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
@@ -669,15 +1110,42 @@ def remove_memory(user_id: str, memory_id: int):
 
 # ─── Feedback & Self-Learning Endpoints ───────────────────────────────────────
 
-@app.post("/feedback", response_model=FeedbackResponse, dependencies=[Depends(verify_api_auth)])
-def submit_feedback(request: FeedbackRequest):
+@app.post("/feedback", response_model=FeedbackResponse)
+def submit_feedback(request: FeedbackRequest, auth: AuthContext = Depends(verify_api_auth)):
     """
     Submits explicit user feedback (positive, negative, or neutral) on an interaction.
-    Resolves persistent interaction context by interaction_id when provided and
-    prevents duplicate submissions for the same interaction.
+    Derives user identity from verified authentication in JWT mode and validates
+    interaction ownership before recording.
     """
+    if auth.auth_mode == "jwt":
+        _resolve_authorized_user(auth, request.user_id)
+
     interaction = interaction_store.get_interaction(request.interaction_id) if request.interaction_id else None
     interaction_data = interaction or {}
+
+    if interaction:
+        owner_uid = interaction_data.get("user_id")
+        owner_sid = interaction_data.get("session_id")
+        if auth.auth_mode == "jwt" and owner_uid and owner_uid != auth.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: cannot submit feedback for another user's interaction.",
+            )
+        if request.user_id is not None and owner_uid and request.user_id != owner_uid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Feedback user_id does not match the referenced interaction owner.",
+            )
+        if request.session_id is not None and owner_sid and request.session_id != owner_sid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Feedback session_id does not match the referenced interaction session.",
+            )
+        effective_user_id = _resolve_authorized_user(auth, owner_uid)
+        effective_session_id = owner_sid or "default"
+    else:
+        effective_user_id = _resolve_authorized_user(auth, request.user_id)
+        effective_session_id = request.session_id or "default"
 
     query = request.query or interaction_data.get("query")
     response = request.response or interaction_data.get("response")
@@ -693,8 +1161,8 @@ def submit_feedback(request: FeedbackRequest):
             query=query,
             response=response,
             rating=request.rating,
-            user_id=request.user_id or interaction_data.get("user_id", "demo_user"),
-            session_id=request.session_id or interaction_data.get("session_id", "default"),
+            user_id=effective_user_id,
+            session_id=effective_session_id,
             interaction_id=request.interaction_id,
             memories_used=interaction_data.get("memories_used", []),
             rag_chunks_used=interaction_data.get("rag_chunks_used", []),
@@ -717,10 +1185,12 @@ def submit_feedback(request: FeedbackRequest):
 def list_feedback(
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    auth: AuthContext = Depends(verify_api_auth),
 ):
-    """List recorded feedback entries with pagination and aggregate statistics."""
-    stats = feedback_store.get_feedback_stats()
-    all_feedbacks = feedback_store.load_feedback()
+    """List recorded feedback entries scoped to the authenticated user."""
+    scope_uid = _scope_user_for_shared_endpoint(auth)
+    stats = feedback_store.get_feedback_stats(user_id=scope_uid)
+    all_feedbacks = feedback_store.load_feedback(user_id=scope_uid)
     sliced = all_feedbacks[offset : offset + limit]
     return {
         "total": stats["total_feedback"],
@@ -729,18 +1199,20 @@ def list_feedback(
     }
 
 
-@app.post("/learning/optimize", response_model=OptimizationTriggerResponse, dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
-def trigger_learning_optimization(request: OptimizationTriggerRequest = OptimizationTriggerRequest()):
+@app.post("/learning/optimize", response_model=OptimizationTriggerResponse, dependencies=[Depends(enforce_rate_limit)])
+def trigger_learning_optimization(
+    request: OptimizationTriggerRequest = OptimizationTriggerRequest(),
+    auth: AuthContext = Depends(verify_api_auth),
+):
     """
-    Triggers the controlled feedback-driven self-learning optimization pipeline:
-    1. Clusters negative feedback and identifies recurring weaknesses.
-    2. Generates candidate behavioral guidance.
-    3. Executes before-vs-after response evaluation across independent scenarios.
-    4. Accepts, rejects, or marks inconclusive and persists full audit trail.
+    Triggers the controlled feedback-driven self-learning optimization pipeline
+    scoped strictly to the authenticated user.
     """
+    scope_uid = _scope_user_for_shared_endpoint(auth)
     proposal = optimizer.generate_proposal_from_feedback(
         limit=request.limit or 10,
         use_live_llm=request.use_live_llm,
+        user_id=scope_uid,
     )
     if not proposal:
         return OptimizationTriggerResponse(
@@ -761,21 +1233,24 @@ def trigger_learning_optimization(request: OptimizationTriggerRequest = Optimiza
 def get_learning_history(
     limit: Optional[int] = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    auth: AuthContext = Depends(verify_api_auth),
 ):
     """
     Returns learning effectiveness metrics, active validated guidelines,
-    rejected rules, and the full proposal validation audit log.
+    rejected rules, and proposals scoped strictly to the authenticated user.
     """
-    fb_stats = feedback_store.get_feedback_stats()
-    total_interactions = interaction_store.count_interactions()
+    scope_uid = _scope_user_for_shared_endpoint(auth)
+    fb_stats = feedback_store.get_feedback_stats(user_id=scope_uid)
+    total_interactions = interaction_store.count_interactions(user_id=scope_uid)
     stats = learning_history_store.get_statistics(
         feedback_stats=fb_stats,
         total_interactions=total_interactions,
+        user_id=scope_uid,
     )
-    guidance = learning_history_store.get_active_guidance()
-    guidance_records = learning_history_store.get_guidance_records(include_inactive=True)
-    rejected_rules = learning_history_store.get_rejected_rules()
-    proposals = learning_history_store.get_proposals(limit=limit, offset=offset)
+    guidance = learning_history_store.get_active_guidance(user_id=scope_uid)
+    guidance_records = learning_history_store.get_guidance_records(include_inactive=True, user_id=scope_uid)
+    rejected_rules = learning_history_store.get_rejected_rules(user_id=scope_uid)
+    proposals = learning_history_store.get_proposals(limit=limit, offset=offset, user_id=scope_uid)
 
     return {
         "statistics": stats,
@@ -789,9 +1264,14 @@ def get_learning_history(
 @app.get("/learning/guidance", response_model=GuidanceListResponse)
 def list_guidance_records(
     active_only: bool = Query(default=False),
+    auth: AuthContext = Depends(verify_api_auth),
 ):
-    """List learned behavioral guidance rules stored in active_guidance with activation state."""
-    records = learning_history_store.get_guidance_records(include_inactive=not active_only)
+    """List learned behavioral guidance rules scoped strictly to the authenticated user."""
+    scope_uid = _scope_user_for_shared_endpoint(auth)
+    records = learning_history_store.get_guidance_records(
+        include_inactive=not active_only,
+        user_id=scope_uid,
+    )
     active_count = sum(1 for r in records if r.get("is_active"))
     return GuidanceListResponse(
         total=len(records),
@@ -801,9 +1281,13 @@ def list_guidance_records(
     )
 
 
-def _set_guidance_status_response(rule_id: int, is_active: bool) -> GuidanceStatusUpdateResponse:
+def _set_guidance_status_response(
+    rule_id: int,
+    is_active: bool,
+    user_id: Optional[str] = None,
+) -> GuidanceStatusUpdateResponse:
     try:
-        updated = learning_history_store.set_guidance_active(rule_id, is_active)
+        updated = learning_history_store.set_guidance_active(rule_id, is_active, user_id=user_id)
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
@@ -824,49 +1308,67 @@ def _set_guidance_status_response(rule_id: int, is_active: bool) -> GuidanceStat
 @app.patch(
     "/learning/guidance/{rule_id}",
     response_model=GuidanceStatusUpdateResponse,
-    dependencies=[Depends(verify_api_auth)],
 )
 def update_guidance_status(
     request: GuidanceStatusUpdateRequest,
     rule_id: int = Path(..., ge=1),
+    auth: AuthContext = Depends(verify_api_auth),
 ):
-    """Activate or deactivate an existing behavioral guidance rule by rule_id."""
-    return _set_guidance_status_response(rule_id, request.is_active)
+    """Activate or deactivate an existing behavioral guidance rule owned by the authenticated user."""
+    return _set_guidance_status_response(
+        rule_id,
+        request.is_active,
+        user_id=_scope_user_for_shared_endpoint(auth),
+    )
 
 
 @app.post(
     "/learning/guidance/{rule_id}/activate",
     response_model=GuidanceStatusUpdateResponse,
-    dependencies=[Depends(verify_api_auth)],
 )
-def activate_guidance_rule(rule_id: int = Path(..., ge=1)):
-    """Activate an existing behavioral guidance rule by rule_id."""
-    return _set_guidance_status_response(rule_id, True)
+def activate_guidance_rule(
+    rule_id: int = Path(..., ge=1),
+    auth: AuthContext = Depends(verify_api_auth),
+):
+    """Activate an existing behavioral guidance rule owned by the authenticated user."""
+    return _set_guidance_status_response(
+        rule_id,
+        True,
+        user_id=_scope_user_for_shared_endpoint(auth),
+    )
 
 
 @app.post(
     "/learning/guidance/{rule_id}/deactivate",
     response_model=GuidanceStatusUpdateResponse,
-    dependencies=[Depends(verify_api_auth)],
 )
-def deactivate_guidance_rule(rule_id: int = Path(..., ge=1)):
-    """Deactivate an existing behavioral guidance rule by rule_id without deleting audit history."""
-    return _set_guidance_status_response(rule_id, False)
+def deactivate_guidance_rule(
+    rule_id: int = Path(..., ge=1),
+    auth: AuthContext = Depends(verify_api_auth),
+):
+    """Deactivate an existing behavioral guidance rule owned by the authenticated user."""
+    return _set_guidance_status_response(
+        rule_id,
+        False,
+        user_id=_scope_user_for_shared_endpoint(auth),
+    )
 
 
 # ─── Session Persistence Endpoints ────────────────────────────────────────────
 
-@app.get("/sessions/{user_id}", dependencies=[Depends(verify_api_auth)])
+@app.get("/sessions/{user_id}")
 def list_user_sessions(
     user_id: str,
     limit: int = Query(default=20, ge=1, le=100),
+    auth: AuthContext = Depends(verify_api_auth),
 ):
-    """List persisted conversation sessions for a user."""
+    """List persisted conversation sessions strictly for the authorized user."""
     try:
         clean_uid = _validate_identifier(user_id, "user_id")
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
+    clean_uid = _resolve_authorized_user(auth, clean_uid)
     sessions_list = session_store.list_sessions(clean_uid, limit=limit)
     return {
         "user_id": clean_uid,
@@ -875,15 +1377,20 @@ def list_user_sessions(
     }
 
 
-@app.get("/sessions/{user_id}/{session_id}", dependencies=[Depends(verify_api_auth)])
-def get_session_messages(user_id: str, session_id: str):
-    """Retrieve persisted conversation messages for a specific user session."""
+@app.get("/sessions/{user_id}/{session_id}")
+def get_session_messages(
+    user_id: str,
+    session_id: str,
+    auth: AuthContext = Depends(verify_api_auth),
+):
+    """Retrieve persisted conversation messages for the authorized user's session."""
     try:
         clean_uid = _validate_identifier(user_id, "user_id")
         clean_sid = _validate_identifier(session_id, "session_id")
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
+    clean_uid = _resolve_authorized_user(auth, clean_uid)
     msgs = session_store.get_messages(clean_uid, clean_sid)
     return {
         "user_id": clean_uid,
@@ -893,22 +1400,27 @@ def get_session_messages(user_id: str, session_id: str):
     }
 
 
-@app.delete("/sessions/{user_id}/{session_id}", dependencies=[Depends(verify_api_auth)])
-def remove_session(user_id: str, session_id: str):
-    """Delete a persisted conversation session."""
+@app.delete("/sessions/{user_id}/{session_id}")
+def remove_session(
+    user_id: str,
+    session_id: str,
+    auth: AuthContext = Depends(verify_api_auth),
+):
+    """Delete a persisted conversation session belonging to the authorized user."""
     try:
         clean_uid = _validate_identifier(user_id, "user_id")
         clean_sid = _validate_identifier(session_id, "session_id")
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
 
+    clean_uid = _resolve_authorized_user(auth, clean_uid)
     deleted = session_store.delete_session(clean_uid, clean_sid)
     return {"success": deleted, "user_id": clean_uid, "session_id": clean_sid}
 
 
 # ─── Live Evaluation Endpoints ────────────────────────────────────────────────
 
-@app.get("/evaluation/retrieval")
+@app.get("/evaluation/retrieval", dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
 def run_live_retrieval_evaluation():
     """
     Execute live baseline vs. contextual memory retrieval evaluation over
@@ -972,11 +1484,12 @@ def run_live_retrieval_evaluation():
     }
 
 
-@app.post("/evaluation/held-out", dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)])
+@app.post("/evaluation/held-out", dependencies=[Depends(enforce_rate_limit)])
 def run_held_out_evaluation(
     request: Optional[HeldOutEvaluationRequest] = Body(default=None),
     use_live_llm: Optional[bool] = Query(default=None),
     use_llm_judge: Optional[bool] = Query(default=None),
+    auth: AuthContext = Depends(verify_api_auth),
 ):
     """
     Evaluate current active learned guidelines against baseline (no guidance)
@@ -999,7 +1512,9 @@ def run_held_out_evaluation(
     if effective_use_live_llm is None:
         effective_use_live_llm = use_live_llm if use_live_llm is not None else use_llm_judge
 
-    active_rules = learning_history_store.get_active_guidance()
+    active_rules = learning_history_store.get_active_guidance(
+        user_id=_scope_user_for_shared_endpoint(auth)
+    )
     report = optimizer.response_evaluator.evaluate_held_out_suite(
         scenarios=scenarios,
         active_rules=active_rules,

@@ -168,12 +168,13 @@ class SelfLearningOptimizer:
         candidate_rule: str,
         feedback_entries: Optional[List[Dict[str, Any]]] = None,
         use_live_llm: Optional[bool] = None,
+        user_id: Optional[str] = "demo_user",
     ) -> Dict[str, Any]:
         """
         Validate a candidate rule using safety gates, duplicate/contradiction checks,
         leakage prevention, and Before-vs-After response evaluation.
         """
-        active_rules = self.history_store.get_active_guidance()
+        active_rules = self.history_store.get_active_guidance(user_id=user_id)
 
         actionable, reason = _is_rule_actionable(candidate_rule)
         if not actionable:
@@ -194,7 +195,7 @@ class SelfLearningOptimizer:
                 "excluded_leakage_cases": [],
             }
 
-        prev_status = self.history_store.has_proposal_for_rule(candidate_rule)
+        prev_status = self.history_store.has_proposal_for_rule(candidate_rule, user_id=user_id)
         if prev_status in ("accepted", "rejected"):
             return {
                 "status": "rejected",
@@ -253,19 +254,21 @@ class SelfLearningOptimizer:
         limit: int = 10,
         candidate_override: Optional[Dict[str, str]] = None,
         use_live_llm: Optional[bool] = None,
+        user_id: Optional[str] = "demo_user",
     ) -> Optional[Dict[str, Any]]:
         """
         Execute the full controlled learning loop:
         Feedback Clustering -> Weakness Diagnosis -> Proposal -> Before/After Validation -> Record.
         """
-        negative_fb = self.feedback_store.get_negative_feedback(limit=limit)
+        fb_filter_uid = user_id if user_id is not None else None
+        negative_fb = self.feedback_store.get_negative_feedback(limit=limit, user_id=fb_filter_uid)
         if not negative_fb and not candidate_override:
             logger.info("No negative feedback available to generate improvement proposals.")
             return None
 
         # Exclude feedback already addressed by previously accepted proposals
         addressed_ids = set()
-        for existing_prop in self.history_store.get_proposals():
+        for existing_prop in self.history_store.get_proposals(user_id=user_id):
             if existing_prop.get("status") == "accepted":
                 addressed_ids.update(existing_prop.get("feedback_ids") or [])
 
@@ -302,7 +305,7 @@ class SelfLearningOptimizer:
             failure_category = candidate_override.get("failure_category", top_category)
         else:
             target_weakness, proposed_rule, rationale, failure_category = self._propose_rule(
-                clusters, top_category, cluster_fb
+                clusters, top_category, cluster_fb, user_id=user_id
             )
 
         if not proposed_rule:
@@ -312,6 +315,7 @@ class SelfLearningOptimizer:
             proposed_rule,
             feedback_entries=cluster_fb,
             use_live_llm=use_live_llm,
+            user_id=user_id,
         )
         status = validation["status"]
 
@@ -347,6 +351,7 @@ class SelfLearningOptimizer:
             feedback_ids=feedback_ids,
             rejection_reason=validation["rejection_reason"],
             failure_category=failure_category,
+            user_id=(user_id or "demo_user"),
         )
 
     def _propose_rule(
@@ -354,6 +359,7 @@ class SelfLearningOptimizer:
         clusters: Dict[str, List[Dict[str, Any]]],
         top_category: str,
         cluster_fb: List[Dict[str, Any]],
+        user_id: Optional[str] = "demo_user",
     ) -> Tuple[str, str, str, str]:
         """Generate candidate rule via Gemini with deterministic offline fallback."""
         cluster_lines = []
@@ -365,7 +371,7 @@ class SelfLearningOptimizer:
                 cluster_lines.append(f"  - Query: \"{q}\" | Comment: \"{c}\"")
 
         feedback_summary = "\n".join(cluster_lines)
-        active_guidelines = self.history_store.get_active_guidance()
+        active_guidelines = self.history_store.get_active_guidance(user_id=user_id)
         active_text = "\n".join(f"- {r}" for r in active_guidelines) if active_guidelines else "None"
 
         if is_gemini_configured():

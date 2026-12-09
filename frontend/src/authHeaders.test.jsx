@@ -47,7 +47,11 @@ describe("Protected GET endpoint authentication compatibility", () => {
       if (
         target.includes("/memories/") ||
         target.includes("/sessions/") ||
-        target.endsWith("/documents")
+        target.endsWith("/documents") ||
+        target.endsWith("/learning/history") ||
+        target.endsWith("/learning/guidance") ||
+        target.includes("/feedback") ||
+        target.endsWith("/evaluation/retrieval")
       ) {
         capturedProtectedCalls.push({ target, headers: options?.headers });
       }
@@ -139,11 +143,27 @@ describe("Protected GET endpoint authentication compatibility", () => {
     const documentListCalls = capturedProtectedCalls.filter((c) =>
       c.target.endsWith("/documents")
     );
+    const learningHistoryCalls = capturedProtectedCalls.filter((c) =>
+      c.target.endsWith("/learning/history")
+    );
+    const learningGuidanceCalls = capturedProtectedCalls.filter((c) =>
+      c.target.endsWith("/learning/guidance")
+    );
+    const feedbackCalls = capturedProtectedCalls.filter((c) =>
+      c.target.includes("/feedback")
+    );
+    const retrievalEvalCalls = capturedProtectedCalls.filter((c) =>
+      c.target.endsWith("/evaluation/retrieval")
+    );
 
     expect(memoryCalls).toHaveLength(4);
     expect(sessionListCalls).toHaveLength(1);
     expect(sessionDetailCalls).toHaveLength(1);
     expect(documentListCalls).toHaveLength(1);
+    expect(learningHistoryCalls).toHaveLength(3);
+    expect(learningGuidanceCalls).toHaveLength(1);
+    expect(feedbackCalls).toHaveLength(1);
+    expect(retrievalEvalCalls).toHaveLength(1);
 
     for (const call of capturedProtectedCalls) {
       expect(call.headers).toEqual({

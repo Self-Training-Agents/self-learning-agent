@@ -3,7 +3,7 @@ import logging
 import uuid
 from typing import Dict, Any, List, Optional
 
-from backend.db.database import db_manager, utc_now
+from backend.db.database import LEGACY_QUARANTINE_USER_ID, db_manager, utc_now
 
 logger = logging.getLogger("self_learning_agent.learning_history")
 
@@ -17,11 +17,19 @@ class LearningHistoryStore:
     def __init__(self, file_path: Optional[str] = None):
         self._legacy_file_path = file_path
 
-    def get_active_guidance(self) -> List[str]:
+    def _user_scope_clause(self, user_id: Optional[str], alias: str = "") -> tuple[str, tuple]:
+        prefix = f"{alias}." if alias else ""
+        if user_id is not None:
+            return f"{prefix}user_id = ?", (user_id.strip(),)
+        return f"{prefix}user_id != ?", (LEGACY_QUARANTINE_USER_ID,)
+
+    def get_active_guidance(self, user_id: Optional[str] = "demo_user") -> List[str]:
         """Returns ONLY validated, accepted behavioral rules for prompt injection."""
+        clause, params = self._user_scope_clause(user_id)
         with db_manager.read_connection() as conn:
             rows = conn.execute(
-                "SELECT rule_text FROM active_guidance WHERE is_active = 1 ORDER BY rule_id ASC"
+                f"SELECT rule_text FROM active_guidance WHERE {clause} AND is_active = 1 ORDER BY rule_id ASC",
+                params,
             ).fetchall()
             return [r["rule_text"] for r in rows if r["rule_text"]]
 
@@ -35,79 +43,108 @@ class LearningHistoryStore:
             "created_at": row["created_at"],
         }
 
-    def get_guidance_records(self, include_inactive: bool = True) -> List[Dict[str, Any]]:
+    def get_guidance_records(
+        self,
+        include_inactive: bool = True,
+        user_id: Optional[str] = "demo_user",
+    ) -> List[Dict[str, Any]]:
         """List behavioral guidance records stored in active_guidance."""
+        clause, params = self._user_scope_clause(user_id)
         query = (
             "SELECT rule_id, proposal_id, rule_text, failure_category, is_active, created_at "
-            "FROM active_guidance"
+            f"FROM active_guidance WHERE {clause}"
         )
         if not include_inactive:
-            query += " WHERE is_active = 1"
+            query += " AND is_active = 1"
         query += " ORDER BY rule_id ASC"
 
         with db_manager.read_connection() as conn:
-            rows = conn.execute(query).fetchall()
+            rows = conn.execute(query, params).fetchall()
             return [self._guidance_row_to_dict(r) for r in rows]
 
-    def list_guidance(self, active_only: bool = False) -> List[Dict[str, Any]]:
+    def list_guidance(
+        self,
+        active_only: bool = False,
+        user_id: Optional[str] = "demo_user",
+    ) -> List[Dict[str, Any]]:
         """Compatible alias returning structured validated behavioral guidelines with activation status."""
-        return self.get_guidance_records(include_inactive=not active_only)
+        return self.get_guidance_records(include_inactive=not active_only, user_id=user_id)
 
-    def set_guidance_active(self, rule_id: int, is_active: bool) -> Optional[Dict[str, Any]]:
-        """Activate or deactivate an existing guidance rule by rule_id. Returns None if not found."""
+    def set_guidance_active(
+        self,
+        rule_id: int,
+        is_active: bool,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Activate or deactivate an existing guidance rule by rule_id (scoped by user_id when supplied). Returns None if not found."""
         if not isinstance(rule_id, int) or isinstance(rule_id, bool) or rule_id <= 0:
             raise ValueError("rule_id must be a positive integer.")
 
+        clause, scope_params = self._user_scope_clause(user_id)
         next_flag = 1 if is_active else 0
         with db_manager.transaction() as conn:
             existing = conn.execute(
-                "SELECT rule_id FROM active_guidance WHERE rule_id = ?",
-                (rule_id,),
+                f"SELECT rule_id FROM active_guidance WHERE rule_id = ? AND {clause}",
+                (rule_id, *scope_params),
             ).fetchone()
             if not existing:
                 return None
 
             conn.execute(
-                "UPDATE active_guidance SET is_active = ? WHERE rule_id = ?",
-                (next_flag, rule_id),
+                f"UPDATE active_guidance SET is_active = ? WHERE rule_id = ? AND {clause}",
+                (next_flag, rule_id, *scope_params),
             )
             updated = conn.execute(
                 "SELECT rule_id, proposal_id, rule_text, failure_category, is_active, created_at "
-                "FROM active_guidance WHERE rule_id = ?",
-                (rule_id,),
+                f"FROM active_guidance WHERE rule_id = ? AND {clause}",
+                (rule_id, *scope_params),
             ).fetchone()
             return self._guidance_row_to_dict(updated) if updated else None
 
-    def get_rejected_rules(self) -> List[str]:
+    def get_rejected_rules(self, user_id: Optional[str] = "demo_user") -> List[str]:
         """Returns proposed rules that were rejected or inconclusive (never injected)."""
+        clause, params = self._user_scope_clause(user_id)
         with db_manager.read_connection() as conn:
             rows = conn.execute(
-                "SELECT proposed_rule FROM learning_proposals WHERE status IN ('rejected', 'inconclusive') ORDER BY created_at ASC"
+                f"SELECT proposed_rule FROM learning_proposals WHERE {clause} AND status IN ('rejected', 'inconclusive') ORDER BY created_at ASC",
+                params,
             ).fetchall()
             return [r["proposed_rule"] for r in rows if r["proposed_rule"]]
 
-    def has_proposal_for_rule(self, proposed_rule: str) -> Optional[str]:
-        """Check if an identical rule was already accepted or rejected previously."""
+    def has_proposal_for_rule(
+        self,
+        proposed_rule: str,
+        user_id: Optional[str] = "demo_user",
+    ) -> Optional[str]:
+        """Check if an identical rule was already accepted or rejected previously for this user."""
         if not proposed_rule or not proposed_rule.strip():
             return None
         target = " ".join(proposed_rule.strip().lower().split())
+        clause, params = self._user_scope_clause(user_id)
         with db_manager.read_connection() as conn:
             row = conn.execute(
-                "SELECT status FROM learning_proposals WHERE LOWER(TRIM(proposed_rule)) = ? ORDER BY created_at DESC LIMIT 1",
-                (target,),
+                f"SELECT status FROM learning_proposals WHERE {clause} AND LOWER(TRIM(proposed_rule)) = ? ORDER BY created_at DESC LIMIT 1",
+                (*params, target),
             ).fetchone()
             return row["status"] if row else None
 
-    def get_proposals(self, limit: Optional[int] = None, offset: int = 0) -> List[Dict[str, Any]]:
+    def get_proposals(
+        self,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        user_id: Optional[str] = "demo_user",
+    ) -> List[Dict[str, Any]]:
+        clause, params = self._user_scope_clause(user_id)
         with db_manager.read_connection() as conn:
             if limit is not None:
                 rows = conn.execute(
-                    "SELECT * FROM learning_proposals ORDER BY created_at ASC LIMIT ? OFFSET ?",
-                    (int(limit), int(offset)),
+                    f"SELECT * FROM learning_proposals WHERE {clause} ORDER BY created_at ASC LIMIT ? OFFSET ?",
+                    (*params, int(limit), int(offset)),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM learning_proposals ORDER BY created_at ASC"
+                    f"SELECT * FROM learning_proposals WHERE {clause} ORDER BY created_at ASC",
+                    params,
                 ).fetchall()
 
             return [
@@ -139,21 +176,24 @@ class LearningHistoryStore:
         failed_cases: int,
         inconclusive: bool = False,
         details: Optional[Dict[str, Any]] = None,
+        user_id: str = "demo_user",
     ) -> str:
         eval_id = str(uuid.uuid4())
         now = utc_now()
+        owner_uid = (user_id or "demo_user").strip()
         with db_manager.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO evaluation_results (
-                    eval_id, proposal_id, eval_type, evaluator_model,
+                    eval_id, user_id, proposal_id, eval_type, evaluator_model,
                     baseline_score, candidate_score, improvement_delta,
                     total_cases, passed_cases, failed_cases, inconclusive,
                     details_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     eval_id,
+                    owner_uid,
                     proposal_id,
                     eval_type,
                     evaluator_model,
@@ -180,6 +220,7 @@ class LearningHistoryStore:
         feedback_ids: Optional[List[str]] = None,
         rejection_reason: Optional[str] = None,
         failure_category: str = "general_quality",
+        user_id: str = "demo_user",
     ) -> Dict[str, Any]:
         """
         Atomically record a proposal, its validation metrics, and store accepted rules
@@ -191,19 +232,21 @@ class LearningHistoryStore:
 
         proposal_id = str(uuid.uuid4())
         clean_rule = proposed_rule.strip()
+        owner_uid = (user_id or "demo_user").strip()
         now = utc_now()
 
         with db_manager.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO learning_proposals (
-                    proposal_id, target_weakness, failure_category, proposed_rule,
+                    proposal_id, user_id, target_weakness, failure_category, proposed_rule,
                     rationale, status, rejection_reason, feedback_ids_json,
                     validation_results_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     proposal_id,
+                    owner_uid,
                     target_weakness.strip(),
                     failure_category.strip() or "general_quality",
                     clean_rule,
@@ -219,25 +262,26 @@ class LearningHistoryStore:
             if norm_status == "accepted" and clean_rule:
                 conn.execute(
                     """
-                    INSERT INTO active_guidance (proposal_id, rule_text, failure_category, is_active, created_at)
-                    VALUES (?, ?, ?, 1, ?)
-                    ON CONFLICT(rule_text) DO NOTHING
+                    INSERT INTO active_guidance (user_id, proposal_id, rule_text, failure_category, is_active, created_at)
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(user_id, rule_text) DO NOTHING
                     """,
-                    (proposal_id, clean_rule, failure_category, now),
+                    (owner_uid, proposal_id, clean_rule, failure_category, now),
                 )
 
             if validation_results:
                 conn.execute(
                     """
                     INSERT INTO evaluation_results (
-                        eval_id, proposal_id, eval_type, evaluator_model,
+                        eval_id, user_id, proposal_id, eval_type, evaluator_model,
                         baseline_score, candidate_score, improvement_delta,
                         total_cases, passed_cases, failed_cases, inconclusive,
                         details_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(uuid.uuid4()),
+                        owner_uid,
                         proposal_id,
                         validation_results.get("eval_type", "before_vs_after_response"),
                         validation_results.get("evaluator_model", "deterministic_rubric"),
@@ -271,13 +315,14 @@ class LearningHistoryStore:
         self,
         feedback_stats: Optional[Dict[str, Any]] = None,
         total_interactions: Optional[int] = None,
+        user_id: Optional[str] = "demo_user",
     ) -> Dict[str, Any]:
         """Compute genuine learning effectiveness metrics dynamically from SQLite."""
-        proposals = self.get_proposals()
+        proposals = self.get_proposals(user_id=user_id)
         accepted = [p for p in proposals if p.get("status") == "accepted"]
         rejected = [p for p in proposals if p.get("status") == "rejected"]
         inconclusive = [p for p in proposals if p.get("status") == "inconclusive"]
-        active_rules = self.get_active_guidance()
+        active_rules = self.get_active_guidance(user_id=user_id)
 
         fb = feedback_stats or {
             "total_feedback": 0,
@@ -289,15 +334,18 @@ class LearningHistoryStore:
             "repeated_mistake_frequency": {},
         }
 
+        clause, params = self._user_scope_clause(user_id, alias="e")
         with db_manager.read_connection() as conn:
             eval_rows = conn.execute(
-                """
+                f"""
                 SELECT e.proposal_id, e.baseline_score, e.candidate_score, e.improvement_delta,
                        e.evaluator_model, e.details_json, e.created_at, p.status
                 FROM evaluation_results e
                 LEFT JOIN learning_proposals p ON e.proposal_id = p.proposal_id
+                WHERE {clause}
                 ORDER BY e.created_at ASC
-                """
+                """,
+                params,
             ).fetchall()
 
         baseline_scores = [float(r["baseline_score"]) for r in eval_rows if r["baseline_score"] is not None]
