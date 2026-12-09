@@ -341,8 +341,17 @@ def test_live_uvicorn_sigterm_graceful_shutdown_and_persistence(tmp_path):
     env = os.environ.copy()
     env["DB_PATH"] = db_file
     env["API_AUTH_TOKEN"] = ""
+    is_windows = sys.platform == "win32"
 
     def _start_server(port: int):
+        popen_kwargs = {
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if is_windows:
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -354,13 +363,11 @@ def test_live_uvicorn_sigterm_graceful_shutdown_and_persistence(tmp_path):
                 "--port",
                 str(port),
                 "--log-level",
-                "warning",
+                "info",
                 "--timeout-graceful-shutdown",
                 "5",
             ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            **popen_kwargs,
         )
         http = httpx.Client(trust_env=False, timeout=5.0)
         for _ in range(50):
@@ -369,8 +376,43 @@ def test_live_uvicorn_sigterm_graceful_shutdown_and_persistence(tmp_path):
                     return proc, http
             except Exception:
                 time.sleep(0.1)
+        http.close()
         proc.kill()
+        proc.wait(timeout=5)
         raise RuntimeError("uvicorn failed to become healthy")
+
+    def _stop_server_gracefully(proc: subprocess.Popen, http: httpx.Client):
+        http.close()
+        shutdown_sig = signal.CTRL_BREAK_EVENT if is_windows else signal.SIGTERM
+        # Windows Uvicorn restores default SIGBREAK before raising it post-shutdown (exit code 3),
+        # whereas Win32 TerminateProcess returns 1 without executing graceful shutdown.
+        expected_exit_codes = (0, 3) if is_windows else (0, -signal.SIGTERM)
+
+        try:
+            try:
+                if proc.poll() is None:
+                    proc.send_signal(shutdown_sig)
+                stdout_bytes, stderr_bytes = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired as exc:
+                raise AssertionError(
+                    "uvicorn did not shut down gracefully within timeout"
+                ) from exc
+
+            combined_logs = (
+                stdout_bytes.decode("utf-8", errors="replace")
+                + "\n"
+                + stderr_bytes.decode("utf-8", errors="replace")
+            )
+            assert proc.returncode in expected_exit_codes, (
+                f"Unexpected exit code {proc.returncode}; expected graceful shutdown in {expected_exit_codes}.\n{combined_logs}"
+            )
+            assert "Shutting down" in combined_logs
+            assert "Application shutdown complete." in combined_logs
+            assert "Finished server process" in combined_logs
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
 
     p1, h1 = _start_server(8771)
     try:
@@ -390,10 +432,7 @@ def test_live_uvicorn_sigterm_graceful_shutdown_and_persistence(tmp_path):
         assert opt_res.status_code == 200
         assert opt_res.json()["proposal"]["status"] == "accepted"
     finally:
-        h1.close()
-        p1.send_signal(signal.SIGTERM)
-        exit_code = p1.wait(timeout=10)
-        assert exit_code in (0, -signal.SIGTERM)
+        _stop_server_gracefully(p1, h1)
 
     p2, h2 = _start_server(8772)
     try:
@@ -402,9 +441,7 @@ def test_live_uvicorn_sigterm_graceful_shutdown_and_persistence(tmp_path):
         assert hist["statistics"]["accepted_proposals"] == 1
         assert len(hist["active_guidance"]) == 1
     finally:
-        h2.close()
-        p2.send_signal(signal.SIGTERM)
-        assert p2.wait(timeout=10) in (0, -signal.SIGTERM)
+        _stop_server_gracefully(p2, h2)
 
 
 def test_guidance_activation_deactivation_and_held_out_query_or_body():
