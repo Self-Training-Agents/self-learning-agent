@@ -1,6 +1,13 @@
 import { useState, useEffect, useRef } from "react";
 import benchmarkData from "../../evaluations/baseline_vs_contextual_results.json";
-import { API_BASE_URL, API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+import {
+  API_BASE_URL,
+  API_ENDPOINTS,
+  apiFetch,
+  buildApiHeaders,
+  notifyAuthRequired,
+  parseApiError,
+} from "./api";
 
 function isFiniteNumber(value) {
   return typeof value === "number" && Number.isFinite(value);
@@ -164,6 +171,9 @@ function Evaluation({ userId = "demo_user" }) {
             if (typeof healthData?.gemini_configured === "boolean") {
               geminiConfigured = healthData.gemini_configured;
             }
+            if (healthData?.auth_required) {
+              notifyAuthRequired(true);
+            }
           } catch {
             // Legacy/minimal health payload without JSON body still marks backend online
           }
@@ -179,11 +189,15 @@ function Evaluation({ userId = "demo_user" }) {
 
       if (backendOnline) {
         const [memResult, learnResult, retResult] = await Promise.allSettled([
-          fetch(API_ENDPOINTS.memories(userId), {
+          apiFetch(API_ENDPOINTS.memories(userId), {
             headers: buildApiHeaders(),
           }),
-          fetch(API_ENDPOINTS.learningHistory()),
-          fetch(API_ENDPOINTS.evaluationRetrieval()),
+          apiFetch(API_ENDPOINTS.learningHistory(), {
+            headers: buildApiHeaders(),
+          }),
+          apiFetch(API_ENDPOINTS.evaluationRetrieval(), {
+            headers: buildApiHeaders(),
+          }),
         ]);
 
         if (memResult.status === "fulfilled" && memResult.value.ok) {
@@ -287,7 +301,7 @@ function Evaluation({ userId = "demo_user" }) {
     setOptimizeStatusMsg(null);
     setLearningEvalError(null);
     try {
-      const res = await fetch(API_ENDPOINTS.learningOptimize(), {
+      const res = await apiFetch(API_ENDPOINTS.learningOptimize(), {
         method: "POST",
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: 10 }),
@@ -321,7 +335,7 @@ function Evaluation({ userId = "demo_user" }) {
     setHeldOutLoading(true);
     setHeldOutError(null);
     try {
-      const res = await fetch(API_ENDPOINTS.evaluationHeldOut(), {
+      const res = await apiFetch(API_ENDPOINTS.evaluationHeldOut(), {
         method: "POST",
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),

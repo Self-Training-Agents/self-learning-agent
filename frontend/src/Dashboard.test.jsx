@@ -152,7 +152,8 @@ describe("Dashboard component", () => {
         expect.objectContaining({ headers: expect.any(Object) })
       );
       expect(fetchSpy).toHaveBeenCalledWith(
-        expect.stringMatching(/\/learning\/history$/)
+        expect.stringMatching(/\/learning\/history$/),
+        expect.objectContaining({ headers: expect.any(Object) })
       );
     });
 

@@ -673,7 +673,8 @@ describe("LearningHistory component", () => {
       screen.queryByRole("button", { name: "Load More Feedback" })
     ).not.toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/\/feedback\?limit=50&offset=50$/)
+      expect.stringMatching(/\/feedback\?limit=50&offset=50$/),
+      expect.objectContaining({ headers: expect.any(Object) })
     );
   });
 

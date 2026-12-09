@@ -6,8 +6,17 @@ export const NAV_ITEMS = [
   { id: "learning", label: "Learning History", path: "/learning-history" },
 ];
 
+const AUTH_PATHS = new Map([
+  ["/login", { id: "login", label: "Sign In", path: "/login" }],
+  ["/register", { id: "register", label: "Create Account", path: "/register" }],
+]);
+
 const PATH_TO_ITEM = new Map(NAV_ITEMS.map((item) => [item.path, item]));
-const PAGE_TO_PATH = new Map(NAV_ITEMS.map((item) => [item.id, item.path]));
+const PAGE_TO_PATH = new Map([
+  ...NAV_ITEMS.map((item) => [item.id, item.path]),
+  ["login", "/login"],
+  ["register", "/register"],
+]);
 
 /**
  * Strips redundant trailing slashes while keeping root "/".
@@ -37,7 +46,7 @@ export function resolveRoute(pathname) {
     };
   }
 
-  const matched = PATH_TO_ITEM.get(lower);
+  const matched = PATH_TO_ITEM.get(lower) || AUTH_PATHS.get(lower);
   if (matched) {
     return {
       page: matched.id,

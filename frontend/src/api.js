@@ -8,16 +8,94 @@ export const API_BASE_URL = (rawBaseUrl || "http://127.0.0.1:8000").replace(
   ""
 );
 
+const isProductionBuild = Boolean(import.meta.env?.PROD);
 const rawAuthToken =
-  typeof import.meta.env?.VITE_API_AUTH_TOKEN === "string"
+  !isProductionBuild && typeof import.meta.env?.VITE_API_AUTH_TOKEN === "string"
     ? import.meta.env.VITE_API_AUTH_TOKEN.trim()
     : "";
 
 export const API_AUTH_TOKEN = rawAuthToken;
 
+const AUTH_SESSION_HINT_KEY = "sla_auth_active";
+
+let inMemoryAccessToken = "";
+let refreshInFlightPromise = null;
+let onAuthExpiredHandler = null;
+let onAuthRequiredHandler = null;
+
+export function setAccessToken(token) {
+  inMemoryAccessToken = typeof token === "string" ? token.trim() : "";
+}
+
+export function getAccessToken() {
+  return inMemoryAccessToken;
+}
+
+export function clearAccessToken() {
+  inMemoryAccessToken = "";
+}
+
+export function setAuthSessionHint(active) {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (active) {
+      sessionStorage.setItem(AUTH_SESSION_HINT_KEY, "1");
+    } else {
+      sessionStorage.removeItem(AUTH_SESSION_HINT_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function hasAuthSessionHint() {
+  if (typeof sessionStorage === "undefined") return false;
+  try {
+    return sessionStorage.getItem(AUTH_SESSION_HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function getCsrfTokenFromCookie() {
+  if (typeof document === "undefined" || !document.cookie) return "";
+  const cookies = document.cookie.split(";");
+  for (const part of cookies) {
+    const [rawName, ...rest] = part.trim().split("=");
+    if (rawName === "sla_csrf_token") {
+      return decodeURIComponent(rest.join("=") || "");
+    }
+  }
+  return "";
+}
+
+export function registerAuthFailureHandler(handler) {
+  onAuthExpiredHandler = typeof handler === "function" ? handler : null;
+  return () => {
+    if (onAuthExpiredHandler === handler) {
+      onAuthExpiredHandler = null;
+    }
+  };
+}
+
+export function registerAuthRequiredHandler(handler) {
+  onAuthRequiredHandler = typeof handler === "function" ? handler : null;
+  return () => {
+    if (onAuthRequiredHandler === handler) {
+      onAuthRequiredHandler = null;
+    }
+  };
+}
+
+export function notifyAuthRequired(required) {
+  if (required && onAuthRequiredHandler) {
+    onAuthRequiredHandler();
+  }
+}
+
 /**
- * Builds request headers for backend API calls, attaching Bearer auth when
- * VITE_API_AUTH_TOKEN is configured.
+ * Builds request headers for backend API calls, attaching Bearer auth from the
+ * in-memory JWT access token (or dev-only fallback in non-production test environments).
  */
 export function buildApiHeaders(extraHeaders = {}) {
   const headers =
@@ -29,10 +107,107 @@ export function buildApiHeaders(extraHeaders = {}) {
   const hasAuthorization = Object.keys(headers).some(
     (key) => key.toLowerCase() === "authorization"
   );
-  if (API_AUTH_TOKEN && !hasAuthorization) {
-    headers.Authorization = `Bearer ${API_AUTH_TOKEN}`;
+  const activeToken = inMemoryAccessToken || (!isProductionBuild ? API_AUTH_TOKEN : "");
+  if (activeToken && !hasAuthorization) {
+    headers.Authorization = `Bearer ${activeToken}`;
   }
   return headers;
+}
+
+export const AUTH_ENDPOINTS = {
+  register: () => apiUrl("/auth/register"),
+  login: () => apiUrl("/auth/login"),
+  refresh: () => apiUrl("/auth/refresh"),
+  logout: () => apiUrl("/auth/logout"),
+  me: () => apiUrl("/auth/me"),
+};
+
+/**
+ * Attempts a silent refresh using the HttpOnly refresh cookie + CSRF double-submit header.
+ * Deduplicates concurrent refresh attempts.
+ */
+export async function attemptTokenRefresh() {
+  if (refreshInFlightPromise) {
+    return refreshInFlightPromise;
+  }
+
+  refreshInFlightPromise = (async () => {
+    try {
+      const csrf = getCsrfTokenFromCookie();
+      const headers = csrf ? { "X-CSRF-Token": csrf } : {};
+      const res = await fetch(AUTH_ENDPOINTS.refresh(), {
+        method: "POST",
+        credentials: "include",
+        headers,
+      });
+      if (!res.ok) {
+        clearAccessToken();
+        setAuthSessionHint(false);
+        return null;
+      }
+      const data = await res.json();
+      if (data?.access_token && data?.user) {
+        setAccessToken(data.access_token);
+        setAuthSessionHint(true);
+        return data;
+      }
+      clearAccessToken();
+      setAuthSessionHint(false);
+      return null;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlightPromise = null;
+    }
+  })();
+
+  return refreshInFlightPromise;
+}
+
+/**
+ * Authentication-aware fetch wrapper that delegates cleanly to fetch() and
+ * transparently refreshes expired access tokens when an active session exists.
+ */
+export async function apiFetch(url, options) {
+  const hadSession = Boolean(inMemoryAccessToken) || hasAuthSessionHint();
+  const res = options === undefined ? await fetch(url) : await fetch(url, options);
+
+  if (res.status !== 401) {
+    return res;
+  }
+
+  if (hadSession) {
+    const refreshed = await attemptTokenRefresh();
+    if (refreshed?.access_token) {
+      const retryHeaders = buildApiHeaders(options?.headers || {});
+      retryHeaders.Authorization = `Bearer ${refreshed.access_token}`;
+      const retryOptions = { ...(options || {}), headers: retryHeaders };
+      return fetch(url, retryOptions);
+    }
+    clearAccessToken();
+    setAuthSessionHint(false);
+    if (onAuthExpiredHandler) {
+      onAuthExpiredHandler("Your session has expired. Please sign in again.");
+    }
+  } else if (onAuthRequiredHandler) {
+    if (isProductionBuild) {
+      onAuthRequiredHandler();
+    } else {
+      try {
+        const healthRes = await fetch(API_ENDPOINTS.health());
+        if (healthRes.ok) {
+          const healthData = await healthRes.json().catch(() => null);
+          if (healthData?.auth_required) {
+            onAuthRequiredHandler();
+          }
+        }
+      } catch {
+        // Keep inline 401 error rendering when health check does not declare auth_required
+      }
+    }
+  }
+
+  return res;
 }
 
 function safeJsonStringify(value) {

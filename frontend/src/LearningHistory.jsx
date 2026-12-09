@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+import { API_ENDPOINTS, apiFetch, buildApiHeaders, parseApiError } from "./api";
 
 const FEEDBACK_PAGE_SIZE = 50;
 
@@ -59,7 +59,7 @@ function summarizeRepeatedMistakes(freqValue) {
   return { total: 0, subtitle: "Recurring failure categories" };
 }
 
-function LearningHistory({ userId = "demo_user", onUserIdChange }) {
+function LearningHistory({ userId = "demo_user", onUserIdChange, lockedUser = false }) {
   const [activeTab, setActiveTab] = useState("memory");
   const [inputUserId, setInputUserId] = useState(userId);
   const [prevUserId, setPrevUserId] = useState(userId);
@@ -122,12 +122,18 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
       feedbackRequestSeqRef.current += 1;
       const requestFeedbackSeq = feedbackRequestSeqRef.current;
       const [memResult, histResult, guidResult, fbResult] = await Promise.allSettled([
-        fetch(API_ENDPOINTS.memories(userId.trim()), {
+        apiFetch(API_ENDPOINTS.memories(userId.trim()), {
           headers: buildApiHeaders(),
         }),
-        fetch(API_ENDPOINTS.learningHistory()),
-        fetch(API_ENDPOINTS.learningGuidance()),
-        fetch(API_ENDPOINTS.feedback(`?limit=${FEEDBACK_PAGE_SIZE}&offset=0`)),
+        apiFetch(API_ENDPOINTS.learningHistory(), {
+          headers: buildApiHeaders(),
+        }),
+        apiFetch(API_ENDPOINTS.learningGuidance(), {
+          headers: buildApiHeaders(),
+        }),
+        apiFetch(API_ENDPOINTS.feedback(`?limit=${FEEDBACK_PAGE_SIZE}&offset=0`), {
+          headers: buildApiHeaders(),
+        }),
       ]);
 
       if (memResult.status === "fulfilled") {
@@ -281,7 +287,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     setOptimizeMessage(null);
     setLearningError(null);
     try {
-      const res = await fetch(API_ENDPOINTS.learningOptimize(), {
+      const res = await apiFetch(API_ENDPOINTS.learningOptimize(), {
         method: "POST",
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ limit: 10 }),
@@ -340,10 +346,13 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     setFeedbackLoadMoreError(null);
 
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         API_ENDPOINTS.feedback(
           `?limit=${FEEDBACK_PAGE_SIZE}&offset=${feedbackNextOffset}`
-        )
+        ),
+        {
+          headers: buildApiHeaders(),
+        }
       );
       if (!res.ok) {
         throw new Error(
@@ -408,7 +417,7 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
     setGuidanceStatusMessage(null);
 
     try {
-      const res = await fetch(API_ENDPOINTS.updateLearningGuidance(ruleId), {
+      const res = await apiFetch(API_ENDPOINTS.updateLearningGuidance(ruleId), {
         method: "PATCH",
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ is_active: targetActive }),
@@ -438,8 +447,12 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
       }
 
       const [guidRefresh, histRefresh] = await Promise.allSettled([
-        fetch(API_ENDPOINTS.learningGuidance()),
-        fetch(API_ENDPOINTS.learningHistory()),
+        apiFetch(API_ENDPOINTS.learningGuidance(), {
+          headers: buildApiHeaders(),
+        }),
+        apiFetch(API_ENDPOINTS.learningHistory(), {
+          headers: buildApiHeaders(),
+        }),
       ]);
 
       if (
@@ -622,30 +635,32 @@ function LearningHistory({ userId = "demo_user", onUserIdChange }) {
 
         {/* User Switcher and Refresh */}
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <form onSubmit={handleUserSubmit} className="flex items-center gap-2 min-w-0">
-            <label htmlFor="userIdInput" className="sr-only">
-              User ID
-            </label>
-            <div className="relative min-w-0">
-              <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500 text-xs">
-                User:
-              </span>
-              <input
-                id="userIdInput"
-                type="text"
-                value={inputUserId}
-                onChange={(e) => setInputUserId(e.target.value)}
-                placeholder="user_id"
-                className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent w-36 sm:w-44 transition-colors"
-              />
-            </div>
-            <button
-              type="submit"
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
-            >
-              Switch
-            </button>
-          </form>
+          {!lockedUser && (
+            <form onSubmit={handleUserSubmit} className="flex items-center gap-2 min-w-0">
+              <label htmlFor="userIdInput" className="sr-only">
+                User ID
+              </label>
+              <div className="relative min-w-0">
+                <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500 text-xs">
+                  User:
+                </span>
+                <input
+                  id="userIdInput"
+                  type="text"
+                  value={inputUserId}
+                  onChange={(e) => setInputUserId(e.target.value)}
+                  placeholder="user_id"
+                  className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent w-36 sm:w-44 transition-colors"
+                />
+              </div>
+              <button
+                type="submit"
+                className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+              >
+                Switch
+              </button>
+            </form>
+          )}
 
           <button
             type="button"

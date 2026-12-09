@@ -5,7 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ENVIRONMENT=production \
     HOST=0.0.0.0 \
     PORT=8000 \
-    DB_PATH=/app/data/agent.db
+    DB_PATH=/app/data/agent.db \
+    INGEST_ALLOWED_DIR=/app/data/documents
 
 WORKDIR /app
 
@@ -17,7 +18,7 @@ COPY evaluations ./evaluations
 COPY scripts ./scripts
 COPY run.py .
 
-RUN mkdir -p /app/data && chmod 755 /app/data
+RUN mkdir -p /app/data /app/data/documents && chmod 755 /app/data /app/data/documents
 
 EXPOSE 8000
 

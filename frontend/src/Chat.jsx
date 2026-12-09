@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+import { API_ENDPOINTS, apiFetch, buildApiHeaders, parseApiError } from "./api";
 import { incrementCompletedInteractions } from "./interactions";
 
 const ToastContext = createContext(null);
@@ -681,7 +681,7 @@ function Chat({
       setSessionsLoading(true);
       setSessionsError(null);
       try {
-        const res = await fetch(API_ENDPOINTS.sessions(requestUserId), {
+        const res = await apiFetch(API_ENDPOINTS.sessions(requestUserId), {
           headers: buildApiHeaders(),
         });
         if (ignore || !isMountedRef.current) return;
@@ -729,7 +729,7 @@ function Chat({
     async function loadPersistedSession() {
       setSessionMessagesLoading(true);
       try {
-        const res = await fetch(API_ENDPOINTS.session(userId, sessionId), {
+        const res = await apiFetch(API_ENDPOINTS.session(userId, sessionId), {
           headers: buildApiHeaders(),
         });
         if (!res.ok) {
@@ -976,7 +976,7 @@ function Chat({
     setSessionDeleteError(null);
 
     try {
-      const res = await fetch(API_ENDPOINTS.session(requestUserId, targetId), {
+      const res = await apiFetch(API_ENDPOINTS.session(requestUserId, targetId), {
         method: "DELETE",
         headers: buildApiHeaders(),
       });
@@ -1164,7 +1164,7 @@ function Chat({
     abortControllerRef.current = controller;
 
     try {
-      const response = await fetch(API_ENDPOINTS.chat(), {
+      const response = await apiFetch(API_ENDPOINTS.chat(), {
         method: "POST",
         headers: buildApiHeaders({
           "Content-Type": "application/json",
@@ -1328,7 +1328,7 @@ function Chat({
     );
 
     try {
-      const res = await fetch(API_ENDPOINTS.feedback(), {
+      const res = await apiFetch(API_ENDPOINTS.feedback(), {
         method: "POST",
         headers: buildApiHeaders({
           "Content-Type": "application/json",

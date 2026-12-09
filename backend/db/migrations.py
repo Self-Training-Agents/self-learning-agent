@@ -5,7 +5,8 @@ import os
 import shutil
 from typing import Dict, Any, Optional
 
-from backend.db.database import DatabaseManager, db_manager, utc_now
+from backend.config import is_production_environment
+from backend.db.database import DatabaseManager, LEGACY_QUARANTINE_USER_ID, db_manager, utc_now
 
 logger = logging.getLogger("self_learning_agent.migrations")
 
@@ -63,6 +64,7 @@ def migrate_json_to_sqlite(
     }
 
     now = utc_now()
+    legacy_scope_owner = LEGACY_QUARANTINE_USER_ID if is_production_environment() else "demo_user"
 
     with manager.transaction() as conn:
         # Check if migration v2 already recorded for this DB
@@ -206,14 +208,15 @@ def migrate_json_to_sqlite(
                 conn.execute(
                     """
                     INSERT INTO learning_proposals (
-                        proposal_id, target_weakness, failure_category, proposed_rule,
+                        proposal_id, user_id, target_weakness, failure_category, proposed_rule,
                         rationale, status, rejection_reason, feedback_ids_json,
                         validation_results_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(proposal_id) DO NOTHING
                     """,
                     (
                         p["proposal_id"],
+                        legacy_scope_owner,
                         str(p.get("target_weakness", "")),
                         str(p.get("failure_category", "general_quality")),
                         str(p.get("proposed_rule", "")),
@@ -232,11 +235,11 @@ def migrate_json_to_sqlite(
                     continue
                 conn.execute(
                     """
-                    INSERT INTO active_guidance (rule_text, created_at, is_active)
-                    VALUES (?, ?, 1)
-                    ON CONFLICT(rule_text) DO NOTHING
+                    INSERT INTO active_guidance (user_id, rule_text, created_at, is_active)
+                    VALUES (?, ?, ?, 1)
+                    ON CONFLICT(user_id, rule_text) DO NOTHING
                     """,
-                    (rule.strip(), now),
+                    (legacy_scope_owner, rule.strip(), now),
                 )
                 counts["guidance"] += 1
 
@@ -255,14 +258,15 @@ def migrate_json_to_sqlite(
                     conn.execute(
                         """
                         INSERT INTO documents (
-                            document_id, filename, source_path, doc_type, content_hash, chunk_count, created_at
-                        ) VALUES (?, ?, ?, ?, ?, 0, ?)
-                        ON CONFLICT(filename) DO NOTHING
+                            document_id, user_id, filename, source_path, doc_type, content_hash, chunk_count, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                        ON CONFLICT(user_id, filename) DO NOTHING
                         """,
-                        (doc_id, source, source, ext, hashlib.sha256(source.encode()).hexdigest(), now),
+                        (doc_id, legacy_scope_owner, source, source, ext, hashlib.sha256(source.encode()).hexdigest(), now),
                     )
                     row = conn.execute(
-                        "SELECT document_id FROM documents WHERE filename = ?", (source,)
+                        "SELECT document_id FROM documents WHERE user_id = ? AND filename = ?",
+                        (legacy_scope_owner, source),
                     ).fetchone()
                     if row:
                         doc_id = row["document_id"]
@@ -272,12 +276,13 @@ def migrate_json_to_sqlite(
 
                 conn.execute(
                     """
-                    INSERT INTO document_chunks (document_id, chunk_id, source, text, embedding_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO document_chunks (document_id, user_id, chunk_id, source, text, embedding_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(document_id, chunk_id) DO NOTHING
                     """,
                     (
                         doc_id,
+                        legacy_scope_owner,
                         int(chunk.get("chunk_id", 0)),
                         source,
                         str(chunk["text"]),

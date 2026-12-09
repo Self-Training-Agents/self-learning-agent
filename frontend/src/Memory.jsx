@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { API_ENDPOINTS, buildApiHeaders, parseApiError } from "./api";
+import { API_ENDPOINTS, apiFetch, buildApiHeaders, parseApiError } from "./api";
 
 const MEMORIES_PAGE_SIZE = 20;
 const ALLOWED_INGEST_EXTENSIONS = [".txt", ".md", ".docx", ".pdf"];
@@ -50,7 +50,7 @@ const CATEGORIES = [
   { id: "personal_context", label: "Personal Context" },
 ];
 
-function Memory({ userId = "demo_user", onUserIdChange }) {
+function Memory({ userId = "demo_user", onUserIdChange, lockedUser = false }) {
   const [inputUserId, setInputUserId] = useState(userId);
   const [prevUserId, setPrevUserId] = useState(userId);
   const [memories, setMemories] = useState([]);
@@ -116,7 +116,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
 
     async function loadData() {
       try {
-        const response = await fetch(
+        const response = await apiFetch(
           API_ENDPOINTS.memories(userId.trim()),
           {
             headers: buildApiHeaders(),
@@ -181,7 +181,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
 
     async function loadDocuments() {
       try {
-        const response = await fetch(API_ENDPOINTS.documents(), {
+        const response = await apiFetch(API_ENDPOINTS.documents(), {
           headers: buildApiHeaders(),
         });
 
@@ -330,7 +330,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     setDeletingId(mem.id);
     setError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         API_ENDPOINTS.deleteMemory(targetUser, mem.id),
         {
           method: "DELETE",
@@ -378,7 +378,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     setDocumentDeleteSuccess(null);
 
     try {
-      const res = await fetch(API_ENDPOINTS.ingest(), {
+      const res = await apiFetch(API_ENDPOINTS.ingest(), {
         method: "POST",
         headers: buildApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ file_path: targetPath }),
@@ -495,7 +495,7 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
     setDocumentDeleteSuccess(null);
 
     try {
-      const res = await fetch(API_ENDPOINTS.deleteDocument(targetName), {
+      const res = await apiFetch(API_ENDPOINTS.deleteDocument(targetName), {
         method: "DELETE",
         headers: buildApiHeaders(),
       });
@@ -650,30 +650,32 @@ function Memory({ userId = "demo_user", onUserIdChange }) {
 
         {/* User Switcher & Refresh Controls */}
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <form onSubmit={handleUserSubmit} className="flex items-center gap-2 min-w-0">
-            <label htmlFor="userIdInput" className="sr-only">
-              User ID
-            </label>
-            <div className="relative min-w-0">
-              <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500 text-xs">
-                User:
-              </span>
-              <input
-                id="userIdInput"
-                type="text"
-                value={inputUserId}
-                onChange={(e) => setInputUserId(e.target.value)}
-                placeholder="user_id"
-                className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent w-36 sm:w-44 transition-colors"
-              />
-            </div>
-            <button
-              type="submit"
-              className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
-            >
-              Switch
-            </button>
-          </form>
+          {!lockedUser && (
+            <form onSubmit={handleUserSubmit} className="flex items-center gap-2 min-w-0">
+              <label htmlFor="userIdInput" className="sr-only">
+                User ID
+              </label>
+              <div className="relative min-w-0">
+                <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500 text-xs">
+                  User:
+                </span>
+                <input
+                  id="userIdInput"
+                  type="text"
+                  value={inputUserId}
+                  onChange={(e) => setInputUserId(e.target.value)}
+                  placeholder="user_id"
+                  className="bg-slate-900 border border-slate-700 rounded-lg pl-12 pr-3 py-2 text-sm text-white placeholder-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:border-transparent w-36 sm:w-44 transition-colors"
+                />
+              </div>
+              <button
+                type="submit"
+                className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium px-3 py-2 rounded-lg border border-slate-700 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950"
+              >
+                Switch
+              </button>
+            </form>
+          )}
 
           <button
             type="button"

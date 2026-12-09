@@ -309,7 +309,13 @@ def test_api_hardening_auth_pagination_and_limits(monkeypatch):
         json={"query": "q2", "response": "r2", "rating": "negative"},
     )
 
-    page = client.get("/feedback?limit=1&offset=1")
+    unauth_get = client.get("/feedback?limit=1&offset=1")
+    assert unauth_get.status_code == 401
+
+    page = client.get(
+        "/feedback?limit=1&offset=1",
+        headers={"Authorization": "Bearer secret-test-token"},
+    )
     assert page.status_code == 200
     assert page.json()["total"] == 2
     assert len(page.json()["feedback"]) == 1
